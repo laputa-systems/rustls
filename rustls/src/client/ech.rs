@@ -1262,6 +1262,7 @@ mod tests {
             ClientSessionKey {
                 config_hash: config.config_hash(),
                 server_name: server_name.clone(),
+                server_name_indication: None,
             },
             Tls13Session::new(
                 &NewSessionTicketPayloadTls13::new(
@@ -1374,6 +1375,7 @@ mod tests {
                 supported_versions: Some(SupportedProtocolVersions {
                     tls13: true,
                     tls12: false,
+                    grease: None,
                 }),
                 ..Default::default()
             }),

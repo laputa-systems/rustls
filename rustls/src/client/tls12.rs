@@ -196,6 +196,7 @@ mod server_hello {
                         session_key,
                         using_ems,
                         transcript,
+                        signed_certificate_timestamps: Vec::new(),
                     };
                     return if must_issue_new_ticket {
                         Ok(Box::new(ExpectNewTicket {
@@ -230,6 +231,11 @@ mod server_hello {
                     session_key,
                     using_ems,
                     transcript,
+                    signed_certificate_timestamps: server_hello
+                        .signed_certificate_timestamps
+                        .as_ref()
+                        .map(|scts| scts.bytes().to_vec())
+                        .unwrap_or_default(),
                 },
                 randoms,
                 suite,
@@ -281,7 +287,7 @@ impl State<ClientSide> for ExpectCertificate {
                 hs: self.hs,
                 randoms: self.randoms,
                 suite: self.suite,
-                server_cert: ServerCertDetails::new(server_cert_chain.into_owned(), vec![]),
+                server_cert: ServerCertDetails::new(server_cert_chain.into_owned(), vec![], vec![]),
                 must_issue_new_ticket: self.must_issue_new_ticket,
                 negotiated_client_type: self.negotiated_client_type,
             })
@@ -319,7 +325,7 @@ impl State<ClientSide> for ExpectCertificateStatusOrServerKx {
                 hs: self.hs,
                 randoms: self.randoms,
                 suite: self.suite,
-                server_cert: ServerCertDetails::new(self.server_cert_chain, vec![]),
+                server_cert: ServerCertDetails::new(self.server_cert_chain, vec![], vec![]),
                 must_issue_new_ticket: self.must_issue_new_ticket,
                 negotiated_client_type: self.negotiated_client_type,
             }
@@ -380,7 +386,7 @@ impl ExpectCertificateStatus {
             server_cert_ocsp_response
         );
 
-        let server_cert = ServerCertDetails::new(self.server_cert_chain, server_cert_ocsp_response);
+        let server_cert = ServerCertDetails::new(self.server_cert_chain, server_cert_ocsp_response, vec![]);
 
         Ok(Box::new(ExpectServerKx {
             hs: self.hs,
@@ -781,6 +787,7 @@ impl VerifySidePeerIdentity<ClientSide> for AwaitServerIdentityVerification {
             identity: &self.peer_identity,
             server_name: &self.hs.session_key.server_name,
             ocsp_response: &self.ocsp_response,
+            signed_certificate_timestamps: &self.hs.signed_certificate_timestamps,
             now: self.hs.config.current_time()?,
         })
     }
@@ -1211,6 +1218,7 @@ struct HandshakeState {
     session_key: ClientSessionKey<'static>,
     using_ems: bool,
     transcript: HandshakeHash,
+    signed_certificate_timestamps: Vec<u8>,
 }
 
 // -- Traffic transit state --

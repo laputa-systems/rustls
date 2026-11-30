@@ -39,6 +39,10 @@ pub use connection::{ClientConnectionBuilder, ClientHandshake, ClientSide, Write
 mod ech;
 pub use ech::{EchConfig, EchGreaseConfig, EchMode, EchStatus};
 
+mod hello_profile;
+pub(crate) use hello_profile::{HelloLayoutSeed, is_grease, permutation_key};
+pub use hello_profile::{ClientHelloProfile, SniHostName};
+
 mod handy;
 #[cfg(feature = "std")]
 pub use handy::ClientSessionMemoryCache;
@@ -410,13 +414,19 @@ impl<'a> Codec<'a> for ClientSessionCommon {
 struct ServerCertDetails {
     cert_chain: CertificateChain<'static>,
     ocsp_response: Vec<u8>,
+    signed_certificate_timestamps: Vec<u8>,
 }
 
 impl ServerCertDetails {
-    fn new(cert_chain: CertificateChain<'static>, ocsp_response: Vec<u8>) -> Self {
+    fn new(
+        cert_chain: CertificateChain<'static>,
+        ocsp_response: Vec<u8>,
+        signed_certificate_timestamps: Vec<u8>,
+    ) -> Self {
         Self {
             cert_chain,
             ocsp_response,
+            signed_certificate_timestamps,
         }
     }
 }
@@ -428,10 +438,15 @@ struct ClientHelloDetails {
     offered_cert_compression: bool,
     offered_cipher_suites: Vec<CipherSuite>,
     offered_key_shares: Vec<NamedGroup>,
+    layout_seed: Option<HelloLayoutSeed>,
 }
 
 impl ClientHelloDetails {
-    fn new(alpn_protocols: Vec<ApplicationProtocol<'static>>, extension_order_seed: u16) -> Self {
+    fn new(
+        alpn_protocols: Vec<ApplicationProtocol<'static>>,
+        extension_order_seed: u16,
+        layout_seed: Option<HelloLayoutSeed>,
+    ) -> Self {
         Self {
             alpn_protocols,
             sent_extensions: Vec::new(),
@@ -439,6 +454,7 @@ impl ClientHelloDetails {
             offered_cert_compression: false,
             offered_cipher_suites: Vec::new(),
             offered_key_shares: Vec::new(),
+            layout_seed,
         }
     }
 

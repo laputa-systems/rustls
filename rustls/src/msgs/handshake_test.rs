@@ -1201,6 +1201,7 @@ fn sample_server_hello_payload() -> ServerHelloPayload {
             }),
             extended_main_secret_ack: Some(()),
             certificate_status_request_ack: Some(()),
+            signed_certificate_timestamps: Some(Payload::new(vec![0, 2, 1, 2])),
             selected_version: Some(ProtocolVersion::TLSv1_2),
             transport_parameters: Some(Payload::new(vec![1, 2, 3])),
             client_certificate_type: Some(CertificateType::RawPublicKey),
@@ -1325,6 +1326,7 @@ fn sample_certificate_payload_tls13() -> CertificatePayloadTls13<'static> {
                 status: Some(CertificateStatus {
                     ocsp_response: SizedPayload::from(Payload::new(vec![1, 2, 3])),
                 }),
+                signed_certificate_timestamps: Some(Payload::new(vec![0, 2, 1, 2])),
             },
         }],
     }

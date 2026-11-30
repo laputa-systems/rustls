@@ -4,7 +4,7 @@ use pki_types::ServerName;
 
 use super::config::ClientConfig;
 use super::hs::{ClientHelloInput, ClientState};
-use crate::client::EchStatus;
+use crate::client::{EchStatus, SniHostName};
 use crate::common_state::{CommonState, EarlyDataEvent, Event, Side};
 use crate::conn::private::SideOutput;
 use crate::conn::{
@@ -53,6 +53,7 @@ pub struct ClientConnectionBuilder {
     pub(crate) config: Arc<ClientConfig>,
     pub(crate) name: ServerName<'static>,
     pub(crate) alpn_protocols: Option<Vec<ApplicationProtocol<'static>>>,
+    pub(crate) server_name_indication: Option<SniHostName>,
 }
 
 impl ClientConnectionBuilder {
@@ -62,19 +63,39 @@ impl ClientConnectionBuilder {
         self
     }
 
+    /// Send `host_name` in the `server_name` extension, byte for byte.
+    ///
+    /// The extension then carries `host_name` instead of a name derived from the
+    /// [`ServerName`] given to [`ClientConfig::connect()`], with no validation, case
+    /// folding or trailing-dot removal, and whatever kind of `ServerName` that is.
+    /// The `ServerName` still identifies the server to the configured
+    /// verifier, and the session cache keys sessions by both.  Without
+    /// [`ClientConfig::enable_sni`] no `server_name` extension is sent, and with
+    /// [`EchMode::Enable`] the outer hello keeps the ECH public name.
+    ///
+    /// [`EchMode::Enable`]: crate::client::EchMode::Enable
+    pub fn with_server_name_indication(mut self, host_name: SniHostName) -> Self {
+        self.server_name_indication = Some(host_name);
+        self
+    }
+
     /// Finalize the builder and create the [`Connection`].
     pub fn build(self, tls: &mut Vec<u8>) -> Result<Connection<ClientSide, Tcp>, Error> {
         let Self {
             config,
             name,
             alpn_protocols,
+            server_name_indication,
         } = self;
 
         let alpn_protocols = alpn_protocols.unwrap_or_else(|| config.alpn_protocols.clone());
         Connection::for_client(
             config,
             name,
-            ClientExtensionsInput::from_alpn(alpn_protocols),
+            ClientExtensionsInput {
+                server_name_indication,
+                ..ClientExtensionsInput::from_alpn(alpn_protocols)
+            },
             Tcp,
             tls,
         )
@@ -112,6 +133,7 @@ impl ClientConnectionBuilder {
                 }
             }),
 
+            server_name_indication: self.server_name_indication,
             ..ClientExtensionsInput::from_alpn(
                 self.alpn_protocols
                     .unwrap_or_else(|| self.config.alpn_protocols.clone()),
@@ -170,13 +192,17 @@ impl ClientConnectionBuilder {
             config,
             name,
             alpn_protocols,
+            server_name_indication,
         } = self;
 
         let alpn_protocols = alpn_protocols.unwrap_or_else(|| config.alpn_protocols.clone());
         Ok(NeedsInput::new(Connection::for_client(
             config,
             name,
-            ClientExtensionsInput::from_alpn(alpn_protocols),
+            ClientExtensionsInput {
+                server_name_indication,
+                ..ClientExtensionsInput::from_alpn(alpn_protocols)
+            },
             Tcp,
             tls,
         )?))

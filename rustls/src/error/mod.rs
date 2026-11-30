@@ -11,7 +11,7 @@ use pki_types::{AlgorithmIdentifier, EchConfigListBytes, ServerName, UnixTime};
 #[cfg(feature = "webpki")]
 use webpki::ExtendedKeyUsage;
 
-use crate::crypto::kx::KeyExchangeAlgorithm;
+use crate::crypto::kx::{KeyExchangeAlgorithm, NamedGroup};
 use crate::crypto::{CipherSuite, GetRandomFailed, InconsistentKeys};
 use crate::enums::{ContentType, HandshakeType};
 use crate::msgs::{Codec, EchConfigPayload};
@@ -1340,6 +1340,7 @@ pub enum PeerIncompatible {
     NoServerNameProvided,
     NullCompressionRequired,
     ServerDoesNotSupportTls12Or13,
+    ServerSelectedUnimplementedCipherSuite(CipherSuite),
     ServerSentHelloRetryRequestWithUnknownExtension,
     ServerTlsVersionIsDisabledByOurConfig,
     SignatureAlgorithmsExtensionRequired,
@@ -1687,6 +1688,24 @@ pub enum ApiMisuse {
 
     /// A verifier or resolver implementation signalled that it does not support any certificate types.
     NoSupportedCertificateTypes,
+
+    /// A [`SniHostName`][] was empty or longer than [`SniHostName::MAX_LEN`][].
+    ///
+    /// [`SniHostName`]: crate::client::SniHostName
+    /// [`SniHostName::MAX_LEN`]: crate::client::SniHostName::MAX_LEN
+    InvalidServerNameIndication,
+
+    /// A [`ClientHelloProfile`][] named a key share group the provider has no TLS 1.3
+    /// key exchange for.
+    ///
+    /// [`ClientHelloProfile`]: crate::client::ClientHelloProfile
+    UnsupportedKeyShareGroup(NamedGroup),
+
+    /// A [`ClientHelloProfile`][] asked for ECH GREASE, which needs an X25519 key
+    /// exchange group in the provider.
+    ///
+    /// [`ClientHelloProfile`]: crate::client::ClientHelloProfile
+    EchGreaseRequiresX25519,
 
     /// [`Nonce::to_array()`][] called with incorrect array size.
     ///

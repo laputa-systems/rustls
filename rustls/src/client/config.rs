@@ -9,6 +9,7 @@ use pki_types::PrivateKeyDer;
 use pki_types::{FipsStatus, ServerName, UnixTime};
 
 use super::ech::EchMode;
+use super::hello_profile::{ClientHelloProfile, SniHostName};
 #[cfg(feature = "std")]
 use super::handy::ClientSessionMemoryCache;
 use super::handy::{FailResolveClientCert, NoClientSessionStorage};
@@ -193,6 +194,11 @@ pub struct ClientConfig {
 
     /// How to offer Encrypted Client Hello (ECH). The default is to not offer ECH.
     pub(super) ech_mode: Option<EchMode>,
+
+    /// Lay out `ClientHello` messages the way BoringSSL does.
+    ///
+    /// The default is `None`, which keeps rustls' own layout.
+    pub client_hello_profile: Option<ClientHelloProfile>,
 }
 
 impl ClientConfig {
@@ -238,6 +244,7 @@ impl ClientConfig {
             config: self.clone(),
             name: server_name,
             alpn_protocols: None,
+            server_name_indication: None,
         }
     }
 
@@ -378,6 +385,11 @@ pub struct ClientSessionKey<'a> {
 
     /// Transport-level identity of the server.
     pub server_name: ServerName<'a>,
+
+    /// The host name sent in place of `server_name`, if any.
+    ///
+    /// See [`ClientConnectionBuilder::with_server_name_indication()`].
+    pub server_name_indication: Option<SniHostName>,
 }
 
 impl ClientSessionKey<'_> {
@@ -386,10 +398,12 @@ impl ClientSessionKey<'_> {
         let Self {
             config_hash,
             server_name,
+            server_name_indication,
         } = self;
         ClientSessionKey {
             config_hash: *config_hash,
             server_name: server_name.to_owned(),
+            server_name_indication: server_name_indication.clone(),
         }
     }
 }
@@ -793,6 +807,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             cert_compressors: compress::default_cert_compressors().to_vec(),
             cert_compression_cache: Arc::new(compress::CompressionCache::default()),
             ech_mode: self.state.client_ech_mode,
+            client_hello_profile: None,
         })
     }
 }

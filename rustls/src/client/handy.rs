@@ -277,6 +277,7 @@ mod tests {
         ClientSessionKey {
             config_hash: Default::default(),
             server_name: ServerName::try_from(name).unwrap(),
+            server_name_indication: None,
         }
     }
 

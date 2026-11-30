@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::hash::Hasher;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::vec;
 
 use pki_types::{CertificateDer, FipsStatus, ServerName, UnixTime};
@@ -12,7 +12,8 @@ use pki_types::{CertificateDer, FipsStatus, ServerName, UnixTime};
 use super::handy::FailResolveClientCert;
 use super::{Tls12Session, Tls13ClientSessionInput, Tls13Session};
 use crate::client::{
-    ClientConfig, ClientCredentialResolver, ClientSessionKey, ClientSessionMemoryCache,
+    ClientConfig, ClientCredentialResolver, ClientHelloProfile, ClientSessionKey,
+    ClientSessionMemoryCache,
     ClientSessionStore, CredentialRequest, Resumption, Tls12Resumption,
 };
 use crate::crypto::cipher::{EncodableVersion, Payload, Record, RecordEncrypter};
@@ -26,7 +27,7 @@ use crate::crypto::{
 use crate::enums::{ApplicationProtocol, CertificateType, HandshakeType, ProtocolVersion};
 use crate::error::{Error, PeerIncompatible, PeerMisbehaved};
 use crate::msgs::{
-    CertificateChain, ChangeCipherSpecPayload, ClientHelloPayload, Codec, Compression, ECCurveType,
+    CertificateChain, CertificateEntry, CertificateExtensions, CertificatePayloadTls13, ChangeCipherSpecPayload, ClientHelloPayload, Codec, Compression, ECCurveType,
     EcParameters, EncryptedExtensions, ExtensionType, HandshakeMessagePayload, HandshakePayload,
     HelloRetryRequest, HelloRetryRequestExtensions, KeyShareEntry, LengthPrefixedBuffer,
     ListLength, MaybeEmpty, Message, MessagePayload, NewSessionTicketExtensions,
@@ -462,6 +463,7 @@ fn test_client_rejects_tls12_server_hello_echoing_compatibility_session_id() {
         ClientSessionKey {
             config_hash: config.config_hash(),
             server_name: server_name.clone(),
+            server_name_indication: None,
         },
         Tls13Session::new(
             &NewSessionTicketPayloadTls13::new(
@@ -1226,6 +1228,7 @@ fn client_receives_ee_accepting_early_data(
         ClientSessionKey {
             config_hash: config.config_hash(),
             server_name: server_name.clone(),
+            server_name_indication: None,
         },
         Tls13Session::new(
             &ticket,
@@ -1309,6 +1312,280 @@ fn client_receives_ee_accepting_early_data(
         .read(&mut enc_ee.as_slice())
         .unwrap();
     process(&mut input, &mut conn)
+}
+
+#[test]
+fn test_client_reports_selected_suite_advertised_without_an_implementation() {
+    let unimplemented = CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA;
+    let error = client_receives_tls12_server_hello_selecting(
+        vec![TLS_TEST_SUITE.common.suite, unimplemented],
+        unimplemented,
+    );
+    assert_eq!(
+        error,
+        PeerIncompatible::ServerSelectedUnimplementedCipherSuite(unimplemented).into()
+    );
+}
+
+#[test]
+fn test_client_rejects_selected_provider_suite_left_out_of_the_profile() {
+    let error = client_receives_tls12_server_hello_selecting(
+        vec![CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA],
+        TLS_TEST_SUITE.common.suite,
+    );
+    assert_eq!(error, PeerMisbehaved::SelectedUnofferedCipherSuite.into());
+}
+
+fn client_receives_tls12_server_hello_selecting(
+    advertised: Vec<CipherSuite>,
+    selected: CipherSuite,
+) -> Error {
+    let mut config = ClientConfig::builder(Arc::new(TEST_PROVIDER.clone()))
+        .with_root_certificates(roots())
+        .with_no_client_auth()
+        .unwrap();
+    config.client_hello_profile = Some(ClientHelloProfile::new(advertised));
+    let config = Arc::new(config);
+    let mut tls = Vec::new();
+    let mut conn = config
+        .connect(ServerName::try_from("localhost").unwrap())
+        .build(&mut tls)
+        .unwrap();
+
+    let sh = Message {
+        version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+        payload: MessagePayload::handshake(HandshakeMessagePayload(HandshakePayload::ServerHello(
+            ServerHelloPayload {
+                legacy_version: ProtocolVersion::TLSv1_2,
+                random: Random::new(config.provider().secure_random).unwrap(),
+                session_id: SessionId::empty(),
+                cipher_suite: selected,
+                compression_method: Compression::Null,
+                extensions: Box::new(ServerExtensions {
+                    extended_main_secret_ack: Some(()),
+                    ..ServerExtensions::default()
+                }),
+            },
+        ))),
+    };
+    let mut input = VecInput::default();
+    input
+        .read(&mut sh.into_wire_bytes().as_slice())
+        .unwrap();
+    process(&mut input, &mut conn).unwrap_err()
+}
+
+#[test]
+fn test_client_rejects_hrr_naming_an_independently_shared_group() {
+    let mut profile = ClientHelloProfile::new(vec![TLS13_TEST_SUITE.suite()]);
+    profile.key_share_groups = vec![
+        HYBRID_PROVIDER.kx_groups[0].name(),
+        KEY_EXCHANGE_GROUP.name(),
+    ];
+    let mut config = ClientConfig::builder(Arc::new(HYBRID_PROVIDER.clone()))
+        .with_root_certificates(roots())
+        .with_no_client_auth()
+        .unwrap();
+    config.client_hello_profile = Some(profile);
+    let mut tls = Vec::new();
+    let mut conn = Arc::new(config)
+        .connect(ServerName::try_from("localhost").unwrap())
+        .build(&mut tls)
+        .unwrap();
+    let ch = client_hello_in(&tls);
+    let shares: Vec<NamedGroup> = ch
+        .key_shares
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|share| share.group)
+        .collect();
+    assert_eq!(
+        shares,
+        [HYBRID_PROVIDER.kx_groups[0].name(), KEY_EXCHANGE_GROUP.name()]
+    );
+
+    let hrr = Message {
+        version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_2),
+        payload: MessagePayload::handshake(HandshakeMessagePayload(
+            HandshakePayload::HelloRetryRequest(HelloRetryRequest {
+                legacy_version: ProtocolVersion::TLSv1_2,
+                session_id: ch.session_id,
+                cipher_suite: TLS13_TEST_SUITE.suite(),
+                extensions: HelloRetryRequestExtensions {
+                    key_share: Some(KEY_EXCHANGE_GROUP.name()),
+                    supported_versions: Some(ProtocolVersion::TLSv1_3),
+                    ..HelloRetryRequestExtensions::default()
+                },
+            }),
+        )),
+    };
+    let mut input = VecInput::default();
+    input
+        .read(&mut hrr.into_wire_bytes().as_slice())
+        .unwrap();
+    assert_eq!(
+        process(&mut input, &mut conn).unwrap_err(),
+        PeerMisbehaved::IllegalHelloRetryRequestWithOfferedGroup.into()
+    );
+}
+
+#[test]
+fn test_client_passes_solicited_tls13_scts_to_the_verifier() {
+    let scts = vec![0, 4, 0, 2, 0xab, 0xcd];
+    let verifier = Arc::new(SctCapturingVerifier {
+        request: true,
+        captured: Mutex::new(None),
+    });
+    let result = client_receives_tls13_certificate_with_scts(verifier.clone(), scts.clone());
+    assert_eq!(result, Err(Error::General("captured".into())));
+    assert_eq!(*verifier.captured.lock().unwrap(), Some(scts));
+}
+
+#[test]
+fn test_client_rejects_unsolicited_tls13_scts() {
+    let verifier = Arc::new(SctCapturingVerifier {
+        request: false,
+        captured: Mutex::new(None),
+    });
+    let result = client_receives_tls13_certificate_with_scts(verifier.clone(), vec![0, 0]);
+    assert_eq!(result, Err(PeerMisbehaved::UnsolicitedCertExtension.into()));
+    assert_eq!(*verifier.captured.lock().unwrap(), None);
+}
+
+fn client_receives_tls13_certificate_with_scts(
+    verifier: Arc<SctCapturingVerifier>,
+    scts: Vec<u8>,
+) -> Result<(), Error> {
+    let provider = Arc::new(CryptoProvider {
+        tls12_cipher_suites: Cow::default(),
+        ..TEST_PROVIDER.clone()
+    });
+    let fake_server_crypto = Arc::new(FakeServerCrypto::new(provider.clone()));
+    let mut config = ClientConfig::builder(provider)
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth()
+        .unwrap();
+    config.key_log = fake_server_crypto.clone();
+
+    let mut tls = Vec::new();
+    let mut conn = Arc::new(config)
+        .connect(ServerName::try_from("localhost").unwrap())
+        .build(&mut tls)
+        .unwrap();
+    let ch = client_hello_in(&tls);
+
+    let sh = Message {
+        version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_3),
+        payload: MessagePayload::handshake(HandshakeMessagePayload(HandshakePayload::ServerHello(
+            ServerHelloPayload {
+                random: Random([0; 32]),
+                compression_method: Compression::Null,
+                cipher_suite: TLS13_TEST_SUITE.suite(),
+                legacy_version: ProtocolVersion::TLSv1_2,
+                session_id: ch.session_id,
+                extensions: Box::new(ServerExtensions {
+                    key_share: Some(KeyShareEntry {
+                        group: KEY_EXCHANGE_GROUP.name(),
+                        payload: KEY_EXCHANGE_GROUP
+                            .start()
+                            .unwrap()
+                            .pub_key()
+                            .to_vec()
+                            .into(),
+                    }),
+                    selected_version: Some(ProtocolVersion::TLSv1_3),
+                    ..ServerExtensions::default()
+                }),
+            },
+        ))),
+    };
+    let mut input = VecInput::default();
+    input
+        .read(&mut sh.into_wire_bytes().as_slice())
+        .unwrap();
+    process(&mut input, &mut conn)?;
+
+    let flight = [
+        HandshakePayload::EncryptedExtensions(Box::new(EncryptedExtensions::default())),
+        HandshakePayload::CertificateTls13(CertificatePayloadTls13 {
+            context: SizedPayload::from(Vec::new()),
+            entries: vec![CertificateEntry {
+                cert: CertificateDer::from(vec![0x30, 0x00]),
+                extensions: CertificateExtensions {
+                    signed_certificate_timestamps: Some(Payload::new(scts)),
+                    ..CertificateExtensions::default()
+                },
+            }],
+        }),
+        HandshakePayload::CertificateVerify(DigitallySignedStruct::new(
+            SignatureScheme::ED25519,
+            vec![0; 64],
+        )),
+    ];
+    let mut encrypter = fake_server_crypto.server_handshake_encrypter();
+    for (seq, payload) in flight.into_iter().enumerate() {
+        let message = Message {
+            version: EncodableVersion::Legacy(ProtocolVersion::TLSv1_3),
+            payload: MessagePayload::handshake(HandshakeMessagePayload(payload)),
+        };
+        let record = Record::<Payload<'_>>::from(message);
+        let mut encrypted = Vec::new();
+        encrypter
+            .encrypt(record.borrow_outbound(), seq as u64, &mut encrypted)
+            .unwrap();
+        input
+            .read(&mut encrypted.as_slice())
+            .unwrap();
+    }
+    process(&mut input, &mut conn)
+}
+
+#[derive(Debug)]
+struct SctCapturingVerifier {
+    request: bool,
+    captured: Mutex<Option<Vec<u8>>>,
+}
+
+impl ServerVerifier for SctCapturingVerifier {
+    fn verify_identity<'a>(
+        &self,
+        identity: &ServerIdentity<'a, '_>,
+    ) -> Result<VerifiedIdentity<'a>, Error> {
+        *self.captured.lock().unwrap() = Some(identity.signed_certificate_timestamps.to_vec());
+        Err(Error::General("captured".into()))
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn verify_tls12_signature(
+        &self,
+        _input: &SignatureVerificationInput<'_>,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        unreachable!()
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn verify_tls13_signature(
+        &self,
+        _input: &SignatureVerificationInput<'_>,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        unreachable!()
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ED25519]
+    }
+
+    fn request_ocsp_response(&self) -> bool {
+        false
+    }
+
+    fn request_signed_certificate_timestamps(&self) -> bool {
+        self.request
+    }
+
+    fn hash_config(&self, _: &mut dyn Hasher) {}
 }
 
 fn client_credentials(provider: &CryptoProvider) -> Credentials {

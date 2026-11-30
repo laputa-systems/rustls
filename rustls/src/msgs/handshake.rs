@@ -7,6 +7,7 @@ use core::{fmt, iter};
 
 use pki_types::CertificateDer;
 
+use crate::client::SniHostName;
 use crate::crypto::cipher::Payload;
 use crate::crypto::kx::ffdhe::FfdheGroup;
 use crate::crypto::kx::{ActiveKeyExchange, KeyExchangeAlgorithm, NamedGroup};
@@ -283,6 +284,7 @@ impl TlsListElement for KeyShareEntry {
 pub(crate) struct SupportedProtocolVersions {
     pub(crate) tls13: bool,
     pub(crate) tls12: bool,
+    pub(crate) grease: Option<ProtocolVersion>,
 }
 
 impl SupportedProtocolVersions {
@@ -305,6 +307,9 @@ impl SupportedProtocolVersions {
 impl Codec<'_> for SupportedProtocolVersions {
     fn encode(&self, bytes: &mut Vec<u8>) {
         let inner = LengthPrefixedBuffer::new(Self::LIST_LENGTH, bytes);
+        if let Some(grease) = self.grease {
+            grease.encode(inner.buf);
+        }
         if self.tls13 {
             ProtocolVersion::TLSv1_3.encode(inner.buf);
         }
@@ -325,7 +330,11 @@ impl Codec<'_> for SupportedProtocolVersions {
             };
         }
 
-        Ok(Self { tls13, tls12 })
+        Ok(Self {
+            tls13,
+            tls12,
+            grease: None,
+        })
     }
 }
 
@@ -362,6 +371,9 @@ pub(crate) struct ClientExtensionsInput {
 
     /// ALPN protocols
     pub(crate) protocols: Option<Vec<ApplicationProtocol<'static>>>,
+
+    /// Host name sent in the `server_name` extension in place of the server name
+    pub(crate) server_name_indication: Option<SniHostName>,
 }
 
 impl ClientExtensionsInput {
@@ -374,6 +386,7 @@ impl ClientExtensionsInput {
         Self {
             transport_parameters: None,
             protocols,
+            server_name_indication: None,
         }
     }
 }
@@ -612,6 +625,9 @@ extension_struct! {
     pub(crate) struct CertificateExtensions<'a> {
         ExtensionType::StatusRequest =>
             pub(crate) status: Option<CertificateStatus<'a>>,
+
+        ExtensionType::SCT =>
+            pub(crate) signed_certificate_timestamps: Option<Payload<'a>>,
     }
 }
 
@@ -619,6 +635,9 @@ impl CertificateExtensions<'_> {
     fn into_owned(self) -> CertificateExtensions<'static> {
         CertificateExtensions {
             status: self.status.map(|s| s.into_owned()),
+            signed_certificate_timestamps: self
+                .signed_certificate_timestamps
+                .map(|scts| scts.into_owned()),
         }
     }
 }
@@ -738,6 +757,19 @@ impl<'a> CertificatePayloadTls13<'a> {
                 .map(CertificateEntry::into_owned)
                 .collect(),
         }
+    }
+
+    pub(crate) fn end_entity_scts(&self) -> &[u8] {
+        self.entries
+            .first()
+            .and_then(|entry| {
+                entry
+                    .extensions
+                    .signed_certificate_timestamps
+                    .as_ref()
+            })
+            .map(|scts| scts.bytes())
+            .unwrap_or_default()
     }
 
     pub(crate) fn end_entity_ocsp(&self) -> Vec<u8> {

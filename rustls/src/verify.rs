@@ -83,6 +83,15 @@ pub trait ServerVerifier: Debug + Send + Sync + Any {
     /// There is no guarantee the server will provide one.
     fn request_ocsp_response(&self) -> bool;
 
+    /// Return `true` if the verifier wants signed certificate timestamps (RFC 6962).
+    ///
+    /// The client then sends an empty `signed_certificate_timestamp` extension, and
+    /// passes any list the server returns in
+    /// [`ServerIdentity::signed_certificate_timestamps`].
+    fn request_signed_certificate_timestamps(&self) -> bool {
+        false
+    }
+
     /// Returns which [`CertificateType`]s this verifier supports.
     ///
     /// Returning an empty slice will result in an error. The default implementation signals
@@ -120,6 +129,13 @@ pub struct ServerIdentity<'a, 'b> {
     /// Empty if no OCSP response was received, and that also
     /// covers the case where `request_ocsp_response()` returns false.
     pub ocsp_response: &'b [u8],
+    /// The server's `SignedCertificateTimestampList` (RFC 6962 section 3.3), if any.
+    ///
+    /// This is the body of the `signed_certificate_timestamp` extension the server
+    /// sent in its TLS 1.2 `ServerHello` or with its TLS 1.3 end-entity certificate.
+    /// It is empty when no list was received, which covers the case where
+    /// [`ServerVerifier::request_signed_certificate_timestamps()`] returns false.
+    pub signed_certificate_timestamps: &'b [u8],
     /// Current time against which time-sensitive inputs should be validated.
     pub now: UnixTime,
 }
@@ -131,6 +147,7 @@ impl<'a, 'b> ServerIdentity<'a, 'b> {
             identity,
             server_name,
             ocsp_response: &[],
+            signed_certificate_timestamps: &[],
             now,
         }
     }

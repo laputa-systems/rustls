@@ -141,6 +141,10 @@ extension_struct! {
         ExtensionType::StatusRequest =>
             pub(crate) certificate_status_request_ack: Option<()>,
 
+        /// Signed certificate timestamps for the server's certificate (RFC 6962)
+        ExtensionType::SCT =>
+            pub(crate) signed_certificate_timestamps: Option<Payload<'a>>,
+
         /// Selected TLS version (RFC 9846)
         ExtensionType::SupportedVersions =>
             pub(crate) selected_version: Option<ProtocolVersion>,
@@ -179,6 +183,7 @@ impl ServerExtensions<'_> {
             server_certificate_type,
             extended_main_secret_ack,
             certificate_status_request_ack,
+            signed_certificate_timestamps,
             selected_version,
             transport_parameters,
             early_data_ack,
@@ -198,6 +203,7 @@ impl ServerExtensions<'_> {
             server_certificate_type,
             extended_main_secret_ack,
             certificate_status_request_ack,
+            signed_certificate_timestamps: signed_certificate_timestamps.map(|x| x.into_owned()),
             selected_version,
             transport_parameters: transport_parameters.map(|x| x.into_owned()),
             early_data_ack,

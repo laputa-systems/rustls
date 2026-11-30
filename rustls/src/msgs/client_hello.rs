@@ -18,6 +18,7 @@ use super::handshake::{
 use crate::crypto::cipher::Payload;
 use crate::crypto::hpke::HpkeSymmetricCipherSuite;
 use crate::crypto::kx::NamedGroup;
+use crate::client::{SniHostName, permutation_key};
 use crate::crypto::{CipherSuite, SignatureScheme};
 use crate::enums::{
     ApplicationProtocol, CertificateCompressionAlgorithm, CertificateType, EchClientHelloType,
@@ -157,6 +158,10 @@ extension_struct! {
         ExtensionType::StatusRequest =>
             pub(crate) certificate_status_request: Option<CertificateStatusRequest>,
 
+        /// Signed certificate timestamps are requested (RFC 6962)
+        ExtensionType::SCT =>
+            pub(crate) signed_certificate_timestamp_request: Option<()>,
+
         /// Supported groups (RFC 4492/RFC 9846)
         ExtensionType::EllipticCurves =>
             pub(crate) named_groups: Option<Vec<NamedGroup>>,
@@ -246,6 +251,12 @@ extension_struct! {
 
         /// Extensions that must appear contiguously.
         pub(crate) contiguous_extensions: Vec<ExtensionType>,
+
+        /// GREASE extensions sent first and last (RFC 8701).
+        pub(crate) grease_extensions: Option<(ExtensionType, ExtensionType)>,
+
+        /// Seed of a uniform extension permutation that replaces `order_seed`.
+        pub(crate) permutation_seed: Option<u64>,
     }
 }
 
@@ -254,6 +265,7 @@ impl ClientExtensions<'_> {
         let Self {
             server_name,
             certificate_status_request,
+            signed_certificate_timestamp_request,
             named_groups,
             ec_point_formats,
             signature_schemes,
@@ -277,10 +289,13 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
+            grease_extensions,
+            permutation_seed,
         } = self;
         ClientExtensions {
             server_name: server_name.map(|x| x.into_owned()),
             certificate_status_request,
+            signed_certificate_timestamp_request,
             named_groups,
             ec_point_formats,
             signature_schemes,
@@ -308,6 +323,8 @@ impl ClientExtensions<'_> {
             encrypted_client_hello_outer,
             order_seed,
             contiguous_extensions,
+            grease_extensions,
+            permutation_seed,
         }
     }
 
@@ -321,7 +338,7 @@ impl ClientExtensions<'_> {
         {
             exts.push(ExtensionType::EncryptedClientHelloOuterExtensions);
         }
-        if self.encrypted_client_hello.is_some() {
+        if self.encrypted_client_hello.is_some() && self.permutation_seed.is_none() {
             exts.push(ExtensionType::EncryptedClientHello);
         }
         if self.preshared_key_offer.is_some() {
@@ -346,6 +363,17 @@ impl ClientExtensions<'_> {
     fn order_insensitive_extensions_in_random_order(&self) -> Vec<ExtensionType> {
         let mut order = self.collect_used();
 
+        if let Some(seed) = self.permutation_seed {
+            order.retain(|ext| {
+                !(matches!(
+                    *ext,
+                    ExtensionType::PreSharedKey | ExtensionType::EncryptedClientHelloOuterExtensions
+                ) || self.contiguous_extensions.contains(ext))
+            });
+            order.sort_by_cached_key(|ext| permutation_key(seed, *ext));
+            return order;
+        }
+
         // Remove extensions which have specific order requirements.
         order.retain(|ext| {
             !(matches!(
@@ -369,12 +397,31 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
     fn encode(&self, bytes: &mut Vec<u8>) {
         let order = self.used_extensions_in_encoding_order();
 
-        if order.is_empty() {
+        if order.is_empty() && self.grease_extensions.is_none() {
             return;
         }
 
         let body = LengthPrefixedBuffer::new(ListLength::U16, bytes);
-        for item in order {
+        let Some((first, last)) = self.grease_extensions else {
+            for item in order {
+                self.encode_one(item, body.buf);
+            }
+            return;
+        };
+
+        first.encode(body.buf);
+        0u16.encode(body.buf);
+        let (unbound, bound_last) = match order.split_last() {
+            Some((&ExtensionType::PreSharedKey, rest)) => (rest, Some(ExtensionType::PreSharedKey)),
+            _ => (&order[..], None),
+        };
+        for item in unbound {
+            self.encode_one(*item, body.buf);
+        }
+        last.encode(body.buf);
+        1u16.encode(body.buf);
+        0u8.encode(body.buf);
+        if let Some(item) = bound_last {
             self.encode_one(item, body.buf);
         }
     }
@@ -509,6 +556,9 @@ pub(crate) enum ServerNamePayload<'a> {
     /// A successfully decoded value:
     SingleDnsName(DnsName<'a>),
 
+    /// A host name the client sends byte for byte.
+    HostName(SniHostName),
+
     /// A DNS name which was actually an IP address
     IpAddress,
 
@@ -520,6 +570,7 @@ impl ServerNamePayload<'_> {
     pub(super) fn into_owned(self) -> ServerNamePayload<'static> {
         match self {
             Self::SingleDnsName(d) => ServerNamePayload::SingleDnsName(d.into_owned()),
+            Self::HostName(h) => ServerNamePayload::HostName(h),
             Self::IpAddress => ServerNamePayload::IpAddress,
             Self::Invalid => ServerNamePayload::Invalid,
         }
@@ -535,6 +586,7 @@ impl ServerNamePayload<'_> {
     pub(crate) fn to_dns_name_normalized(&self) -> Option<DnsName<'static>> {
         match self {
             Self::SingleDnsName(dns_name) => Some(dns_name.to_lowercase_owned()),
+            Self::HostName(_) => None,
             Self::IpAddress => None,
             Self::Invalid => None,
         }
@@ -552,12 +604,13 @@ impl<'a> Codec<'a> for ServerNamePayload<'a> {
     fn encode(&self, bytes: &mut Vec<u8>) {
         let server_name_list = LengthPrefixedBuffer::new(Self::SIZE_LEN, bytes);
 
-        let ServerNamePayload::SingleDnsName(dns_name) = self else {
-            return;
+        let name_slice = match self {
+            ServerNamePayload::SingleDnsName(dns_name) => dns_name.as_ref().as_bytes(),
+            ServerNamePayload::HostName(host_name) => host_name.as_bytes(),
+            _ => return,
         };
 
         ServerNameType::HostName.encode(server_name_list.buf);
-        let name_slice = dns_name.as_ref().as_bytes();
         (name_slice.len() as u16).encode(server_name_list.buf);
         server_name_list
             .buf

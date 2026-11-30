@@ -297,6 +297,9 @@ impl ClientHandler<Tls13CipherSuite> for Handler {
                 sent_status_request: hello
                     .sent_extensions
                     .contains(&ExtensionType::StatusRequest),
+                sent_sct_request: hello
+                    .sent_extensions
+                    .contains(&ExtensionType::SCT),
                 alpn_protocol: None,
             },
             resuming_session,
@@ -328,6 +331,15 @@ impl KeyExchangeChoice {
         if our_key_share.share.group() == their_key_share.group {
             output.output(OutputEvent::KeyExchangeGroup(our_key_share.group));
             return Ok(Self::Whole(our_key_share.share.into_single()));
+        }
+
+        if let Some(other) = our_key_share
+            .independent
+            .into_iter()
+            .find(|other| other.share.group() == their_key_share.group)
+        {
+            output.output(OutputEvent::KeyExchangeGroup(other.group));
+            return Ok(Self::Whole(other.share.into_single()));
         }
 
         let (hybrid_key_share, actual_skxg) = our_key_share
@@ -382,6 +394,25 @@ pub(super) fn initial_key_share(
         });
 
     GroupAndKeyShare::new(group)
+}
+
+/// Starts an independent key share for each of `groups`, in order.
+pub(super) fn profile_key_shares(
+    config: &ClientConfig,
+    groups: &[NamedGroup],
+) -> Result<GroupAndKeyShare, Error> {
+    let mut shares = groups.iter().map(|&name| {
+        let group = config
+            .provider()
+            .find_kx_group(name, ProtocolVersion::TLSv1_3)
+            .ok_or(ApiMisuse::UnsupportedKeyShareGroup(name))?;
+        GroupAndKeyShare::new(group)
+    });
+    let mut primary = shares
+        .next()
+        .ok_or(ApiMisuse::NoKeyExchangeGroupsConfigured)??;
+    primary.independent = shares.collect::<Result<_, _>>()?;
+    Ok(primary)
 }
 
 /// This implements the horrifying TLS1.3 hack where PSK binders have a
@@ -1117,24 +1148,30 @@ impl ExpectCertificate {
 
         // status_request is the only CertificateEntry extension we ever
         // solicit, and only if the verifier asked for an OCSP response.
-        let allowed: &[ExtensionType] = match self.hs.sent_status_request {
-            true => &[ExtensionType::StatusRequest],
-            false => &[],
-        };
+        let solicited = [
+            (self.hs.sent_status_request, ExtensionType::StatusRequest),
+            (self.hs.sent_sct_request, ExtensionType::SCT),
+        ];
+        let allowed: Vec<ExtensionType> = solicited
+            .iter()
+            .filter_map(|&(sent, ext)| sent.then_some(ext))
+            .collect();
         if cert_chain
             .entries
             .iter()
-            .any(|e| !e.extensions.only_contains(allowed))
+            .any(|e| !e.extensions.only_contains(&allowed))
         {
             return Err(PeerMisbehaved::UnsolicitedCertExtension.into());
         }
 
         let end_entity_ocsp = cert_chain.end_entity_ocsp().to_vec();
+        let end_entity_scts = cert_chain.end_entity_scts().to_vec();
         let server_cert = ServerCertDetails::new(
             cert_chain
                 .into_certificate_chain()
                 .into_owned(),
             end_entity_ocsp,
+            end_entity_scts,
         );
 
         Ok(Box::new(ExpectCertificateVerify {
@@ -1208,6 +1245,7 @@ impl State<ClientSide> for ExpectCertificateVerify {
             suite: self.suite,
             quic_params: self.quic_params,
             ocsp_response: self.server_cert.ocsp_response,
+            signed_certificate_timestamps: self.server_cert.signed_certificate_timestamps,
             client_auth: self.client_auth,
             ech: self.ech,
             peer_identity: presented_identity.into_owned(),
@@ -1230,6 +1268,7 @@ struct AwaitServerIdentityVerification {
     suite: Tls13ProtocolSuite,
     quic_params: Option<SizedPayload<'static, u16, MaybeEmpty>>,
     ocsp_response: Vec<u8>,
+    signed_certificate_timestamps: Vec<u8>,
     client_auth: Option<ClientAuthDetails>,
     ech: Ech,
     peer_identity: Identity<'static>,
@@ -1243,6 +1282,7 @@ impl VerifySidePeerIdentity<ClientSide> for AwaitServerIdentityVerification {
             identity: &self.peer_identity,
             server_name: &self.hs.session_key.server_name,
             ocsp_response: &self.ocsp_response,
+            signed_certificate_timestamps: &self.signed_certificate_timestamps,
             now: self.hs.config.current_time()?,
         })
     }
@@ -1586,6 +1626,7 @@ struct HandshakeState {
     key_schedule: KeyScheduleHandshake,
     kx_group: NamedGroup,
     sent_status_request: bool,
+    sent_sct_request: bool,
     alpn_protocol: Option<ApplicationProtocol<'static>>,
 }
 

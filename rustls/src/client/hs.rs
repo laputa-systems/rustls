@@ -10,14 +10,15 @@ use pki_types::ServerName;
 use super::config::{ClientSessionKey, Tls12Resumption};
 use super::ech::{EchMode, EchState, EchStatus};
 use super::{
-    ClientHelloDetails, ClientSessionCommon, ClientSide, Retrieved, Tls12Session, Tls13Session,
-    tls13,
+    ClientHelloDetails, ClientSessionCommon, ClientSide, HelloLayoutSeed, Retrieved, Tls12Session,
+    Tls13Session, is_grease, tls13,
 };
 use crate::check::inappropriate_handshake_message;
 use crate::common_state::{EarlyDataEvent, Event, Output, OutputEvent, Protocol};
 use crate::conn::{Input, State, StateMachine, VerifySidePeerIdentity};
 use crate::crypto::cipher::{EncodableVersion, Payload};
-use crate::crypto::kx::{KeyExchangeAlgorithm, StartedKeyExchange, SupportedKxGroup};
+use crate::crypto::hpke::HpkeSymmetricCipherSuite;
+use crate::crypto::kx::{KeyExchangeAlgorithm, NamedGroup, StartedKeyExchange, SupportedKxGroup};
 use crate::crypto::{CipherSuite, CryptoProvider, rand};
 use crate::enums::{
     ApplicationProtocol, CertificateType, ContentType, HandshakeType, ProtocolVersion,
@@ -27,10 +28,11 @@ use crate::hash_hs::HandshakeHashBuffer;
 use crate::kernel::KernelState;
 use crate::msgs::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
-    ClientSessionTicket, ClientTicketRequest, Compression, EncryptedClientHello, ExtensionType,
+    ClientSessionTicket, ClientTicketRequest, Compression, EncryptedClientHello,
+    EncryptedClientHelloOuter, ExtensionType,
     HandshakeMessagePayload, HandshakePayload, HelloRetryRequest, KeyShareEntry, Message,
     MessagePayload, PskKeyExchangeModes, Random, ServerHelloPayload, ServerNamePayload, SessionId,
-    SupportedEcPointFormats, SupportedProtocolVersions, TransportParameters,
+    SizedPayload, SupportedEcPointFormats, SupportedProtocolVersions, TransportParameters,
 };
 use crate::sealed::Sealed;
 use crate::suites::{PartiallyExtractedSecrets, Suite, SupportedCipherSuite};
@@ -180,7 +182,24 @@ impl ExpectServerHello {
                     .find(|cs| cs.common().suite == server_hello.cipher_suite)
             })
         else {
-            return Err(PeerMisbehaved::SelectedUnofferedCipherSuite.into());
+            let advertised_unimplemented = self.input.config.client_hello_profile.is_some()
+                && self
+                    .input
+                    .hello
+                    .offered_cipher_suites
+                    .contains(&server_hello.cipher_suite)
+                && self
+                    .input
+                    .config
+                    .find_cipher_suite(server_hello.cipher_suite)
+                    .is_none();
+            return Err(match advertised_unimplemented {
+                true => {
+                    PeerIncompatible::ServerSelectedUnimplementedCipherSuite(server_hello.cipher_suite)
+                        .into()
+                }
+                false => PeerMisbehaved::SelectedUnofferedCipherSuite.into(),
+            });
         };
 
         match self.suite {
@@ -312,7 +331,7 @@ impl ExpectServerHelloOrHelloRetryRequest {
                 .as_hybrid_checked(&config.provider().kx_groups, ProtocolVersion::TLSv1_3)
                 .map(|(hybrid, _)| hybrid.component().0);
 
-            if req_group == offered_key_share.share.group() || Some(req_group) == offered_hybrid {
+            if offered_key_share.offers(req_group) || Some(req_group) == offered_hybrid {
                 return Err(PeerMisbehaved::IllegalHelloRetryRequestWithOfferedGroup.into());
             }
         }
@@ -492,6 +511,7 @@ impl ClientHelloInput {
         let session_key = ClientSessionKey {
             config_hash: config.config_hash(),
             server_name,
+            server_name_indication: extra_exts.server_name_indication.clone(),
         };
         let mut resuming = ClientSessionValue::retrieve(&session_key, &config, output);
         let session_id = match &mut resuming {
@@ -527,12 +547,17 @@ impl ClientHelloInput {
             None => SessionId::random(config.provider().secure_random)?,
         };
 
+        let layout_seed = match config.client_hello_profile {
+            Some(_) => Some(HelloLayoutSeed::new(config.provider().secure_random)?),
+            None => None,
+        };
         let hello = ClientHelloDetails::new(
             extra_exts
                 .protocols
                 .clone()
                 .unwrap_or_default(),
             rand::random_u16(config.provider().secure_random)?,
+            layout_seed,
         );
 
         let random = Random::new(config.provider().secure_random)?;
@@ -564,13 +589,20 @@ impl ClientHelloInput {
             transcript_buffer.set_client_auth_enabled();
         }
 
-        let key_share = if self
+        let profile_key_share_groups = self
             .config
-            .supports_version(ProtocolVersion::TLSv1_3, self.protocol)
-        {
-            Some(tls13::initial_key_share(&self.config, &self.session_key)?)
-        } else {
-            None
+            .client_hello_profile
+            .as_ref()
+            .map(|profile| profile.key_share_groups.as_slice())
+            .filter(|groups| !groups.is_empty());
+        let key_share = match (
+            self.config
+                .supports_version(ProtocolVersion::TLSv1_3, self.protocol),
+            profile_key_share_groups,
+        ) {
+            (false, _) => None,
+            (true, Some(groups)) => Some(tls13::profile_key_shares(&self.config, groups)?),
+            (true, None) => Some(tls13::initial_key_share(&self.config, &self.session_key)?),
         };
 
         let ech_state = match self.config.ech_mode.as_ref() {
@@ -615,9 +647,18 @@ fn emit_client_hello_for_retry(
     // builder semantics.
     let forbids_tls12 = input.protocol.is_quic() || ech_state.is_some();
 
+    let profile = config
+        .client_hello_profile
+        .as_ref()
+        .zip(input.hello.layout_seed);
+    let grease = profile
+        .filter(|(profile, _)| profile.grease)
+        .map(|(_, seed)| seed);
+
     let supported_versions = SupportedProtocolVersions {
         tls13: config.supports_version(ProtocolVersion::TLSv1_3, input.protocol),
         tls12: config.supports_version(ProtocolVersion::TLSv1_2, input.protocol) && !forbids_tls12,
+        grease: grease.map(|seed| seed.version()),
     };
 
     // should be unreachable thanks to config builder
@@ -633,23 +674,39 @@ fn emit_client_hello_for_retry(
         },
         // offer groups which are usable for any offered version
         named_groups: Some(
-            config
-                .provider()
-                .kx_groups
-                .iter()
-                .filter_map(|skxg| {
-                    let named_group = skxg.name();
-                    supported_versions
-                        .any(|v| named_group.usable_for_version(v))
-                        .then_some(named_group)
-                })
+            grease
+                .map(|seed| seed.group())
+                .into_iter()
+                .chain(
+                    config
+                        .provider()
+                        .kx_groups
+                        .iter()
+                        .filter_map(|skxg| {
+                            let named_group = skxg.name();
+                            supported_versions
+                                .any(|v| named_group.usable_for_version(v))
+                                .then_some(named_group)
+                        }),
+                )
                 .collect(),
         ),
         signature_schemes: Some(
-            config
-                .verifier()
-                .supported_verify_schemes(),
+            profile
+                .filter(|(profile, _)| profile.grease_signature_algorithms)
+                .map(|(_, seed)| seed.signature_scheme())
+                .into_iter()
+                .chain(
+                    config
+                        .verifier()
+                        .supported_verify_schemes(),
+                )
+                .collect(),
         ),
+        signed_certificate_timestamp_request: config
+            .verifier()
+            .request_signed_certificate_timestamps()
+            .then_some(()),
         protocols: extra_exts.protocols.clone(),
         extended_main_secret_request: Some(()),
         supported_versions: Some(supported_versions),
@@ -695,8 +752,14 @@ fn emit_client_hello_for_retry(
 
         // If we have no ECH state, and SNI is enabled, try to use the input server_name
         // for the SNI domain name.
-        (None, true) => match &input.session_key.server_name {
-            ServerName::DnsName(dns_name) => Some(ServerNamePayload::from(dns_name.clone())),
+        (None, true) => match (
+            &input.session_key.server_name_indication,
+            &input.session_key.server_name,
+        ) {
+            (Some(host_name), _) => Some(ServerNamePayload::HostName(host_name.clone())),
+            (None, ServerName::DnsName(dns_name)) => {
+                Some(ServerNamePayload::from(dns_name.clone()))
+            }
             _ => None,
         },
 
@@ -704,14 +767,26 @@ fn emit_client_hello_for_retry(
         (None, false) => None,
     };
 
-    if let Some(GroupAndKeyShare { share, .. }) = &key_share {
+    if let Some(GroupAndKeyShare {
+        share, independent, ..
+    }) = &key_share
+    {
         debug_assert!(supported_versions.tls13);
-        let mut shares = vec![KeyShareEntry::new(share.group(), share.pub_key())];
-
-        if !retryreq
+        let retry_names_group = retryreq
             .map(|rr| rr.key_share.is_some())
-            .unwrap_or_default()
-        {
+            .unwrap_or_default();
+        let mut shares = Vec::with_capacity(2 + independent.len());
+        if let Some(seed) = grease.filter(|_| !retry_names_group) {
+            shares.push(KeyShareEntry::new(seed.group(), [0u8]));
+        }
+        shares.push(KeyShareEntry::new(share.group(), share.pub_key()));
+        shares.extend(
+            independent
+                .iter()
+                .map(|other| KeyShareEntry::new(other.share.group(), other.share.pub_key())),
+        );
+
+        if !retry_names_group && profile.is_none() {
             // Only for the initial client hello, or a HRR that does not specify a kx group,
             // see if we can send a second KeyShare for "free".  We only do this if the same
             // algorithm is also supported separately by our provider for this version
@@ -818,10 +893,27 @@ fn emit_client_hello_for_retry(
         })
         .collect();
 
-    if supported_versions.tls12 {
+    match profile {
+        Some((profile, seed)) => {
+            cipher_suites = grease
+                .map(|_| seed.cipher_suite())
+                .into_iter()
+                .chain(profile.cipher_suites.iter().copied())
+                .collect();
+            if supported_versions.tls12 {
+                exts.renegotiation_info = Some(SizedPayload::from(Payload::new(Vec::new())));
+            }
+            if profile.permute_extensions {
+                exts.permutation_seed = Some(seed.permutation());
+            }
+        }
         // We don't do renegotiation at all, in fact.
-        cipher_suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
+        None if supported_versions.tls12 => {
+            cipher_suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
+        }
+        None => {}
     }
+    exts.grease_extensions = grease.map(|seed| seed.extensions());
 
     let mut chp_payload = ClientHelloPayload {
         client_version: ProtocolVersion::TLSv1_2,
@@ -832,17 +924,17 @@ fn emit_client_hello_for_retry(
         extensions: exts,
     };
 
-    let ech_grease_ext = config
-        .ech_mode
-        .as_ref()
-        .and_then(|mode| match mode {
-            EchMode::Grease(cfg) => Some(cfg.grease_ext(
-                config.provider().secure_random,
-                input.session_key.server_name.clone(),
-                &chp_payload,
-            )),
-            _ => None,
-        });
+    let ech_grease_ext = match (config.ech_mode.as_ref(), profile) {
+        (Some(EchMode::Grease(cfg)), _) => Some(cfg.grease_ext(
+            config.provider().secure_random,
+            input.session_key.server_name.clone(),
+            &chp_payload,
+        )),
+        (None, Some((profile, seed))) if supported_versions.tls13 => profile
+            .ech_grease
+            .map(|suite| profile_ech_grease(config, suite, &seed)),
+        _ => None,
+    };
 
     match (ech_status, &mut ech_state) {
         // If we haven't offered ECH, or have offered ECH but got a non-rejecting HRR, then
@@ -892,6 +984,7 @@ fn emit_client_hello_for_retry(
         .unwrap_or_default()
         .iter()
         .map(|share| share.group)
+        .filter(|group| !is_grease(u16::from(*group)))
         .collect();
 
     let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
@@ -1003,6 +1096,7 @@ fn emit_client_hello_for_retry(
 pub(super) struct GroupAndKeyShare {
     pub(super) group: &'static dyn SupportedKxGroup,
     pub(super) share: StartedKeyExchange,
+    pub(super) independent: Vec<Self>,
 }
 
 impl GroupAndKeyShare {
@@ -1010,8 +1104,50 @@ impl GroupAndKeyShare {
         Ok(Self {
             group,
             share: group.start()?,
+            independent: Vec::new(),
         })
     }
+
+    pub(super) fn offers(&self, group: NamedGroup) -> bool {
+        self.share.group() == group
+            || self
+                .independent
+                .iter()
+                .any(|other| other.share.group() == group)
+    }
+}
+
+fn profile_ech_grease(
+    config: &ClientConfig,
+    suite: HpkeSymmetricCipherSuite,
+    seed: &HelloLayoutSeed,
+) -> Result<EncryptedClientHello, Error> {
+    let x25519 = config
+        .provider()
+        .find_kx_group(NamedGroup::X25519, ProtocolVersion::TLSv1_3)
+        .ok_or(ApiMisuse::EchGreaseRequiresX25519)?;
+    let enc = x25519.start()?.into_single().pub_key().to_vec();
+
+    // BoringSSL sizes the payload as a plausible EncodedClientHelloInner of
+    // 128 to 224 bytes in 32-byte steps, plus the AEAD tag.
+    let mut steps = [0u8; 1];
+    config
+        .provider()
+        .secure_random
+        .fill(&mut steps)?;
+    let tag_len = suite.aead_id.tag_len().unwrap_or_default();
+    let mut payload = vec![0u8; 32 * (4 + usize::from(steps[0] % 4)) + tag_len];
+    config
+        .provider()
+        .secure_random
+        .fill(&mut payload)?;
+
+    Ok(EncryptedClientHello::Outer(EncryptedClientHelloOuter {
+        cipher_suite: suite,
+        config_id: seed.ech_config_id(),
+        enc: SizedPayload::from(Payload::new(enc)),
+        payload: SizedPayload::from(Payload::new(payload)),
+    }))
 }
 
 /// Prepares `exts` with TLS 1.2 or TLS 1.3 session resumption.

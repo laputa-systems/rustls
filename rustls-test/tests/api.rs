@@ -13,6 +13,8 @@ mod tests_with_ring {
     mod crypto;
     #[path = "api/ffdhe.rs"]
     mod ffdhe;
+    #[path = "api/hello_profile.rs"]
+    mod hello_profile;
     #[path = "api/io.rs"]
     mod io;
     #[path = "api/kernel.rs"]
@@ -47,6 +49,8 @@ mod tests_with_aws_lc_rs {
     mod crypto;
     #[path = "api/ffdhe.rs"]
     mod ffdhe;
+    #[path = "api/hello_profile.rs"]
+    mod hello_profile;
     #[path = "api/io.rs"]
     mod io;
     #[path = "api/kernel.rs"]
