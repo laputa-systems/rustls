@@ -7,6 +7,7 @@ use core::time::Duration;
 pub(crate) use server_hello::TLS12_HANDLER;
 use pki_types::SubjectPublicKeyInfoDer;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use super::config::{ClientConfig, ClientSessionKey};
 use super::hs::ClientState;
@@ -942,7 +943,7 @@ impl VerifySidePeerIdentity<ClientSide> for AwaitServerIdentityVerification {
         // 4a-4d.
         let (secrets, kx_group) = if suite.kx == KeyExchangeAlgorithm::RSA {
             let spki = peer_subject_public_key_info(peer_identity.as_signer())?;
-            let mut premaster = [0u8; 48];
+            let mut premaster = Zeroizing::new([0u8; 48]);
             premaster[..2].copy_from_slice(&ProtocolVersion::TLSv1_2.to_array());
             self.hs
                 .config

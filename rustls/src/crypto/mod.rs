@@ -584,6 +584,11 @@ pub trait RsaKeyTransport: Debug + Send + Sync {
     ///
     /// `spki` is the server certificate's SubjectPublicKeyInfo. The returned
     /// ciphertext is the modulus length in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `spki` does not hold a usable RSA public key, or
+    /// if the encryption fails.
     fn encrypt_premaster(
         &self,
         spki: SubjectPublicKeyInfoDer<'_>,
