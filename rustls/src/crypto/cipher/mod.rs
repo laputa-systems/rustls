@@ -52,6 +52,40 @@ pub trait Tls13AeadAlgorithm: Send + Sync {
 
 /// Factory trait for building [`RecordEncrypter`] and [`RecordDecrypter`] for a TLS1.2 cipher suite.
 pub trait Tls12AeadAlgorithm: Send + Sync + 'static {
+    /// Length of each directional MAC key in the TLS 1.2 key block.
+    ///
+    /// Algorithms returning a nonzero length must override both MAC-aware constructors.
+    /// Traffic-secret extraction is unsupported for those algorithms.
+    fn mac_key_len(&self) -> usize {
+        0
+    }
+
+    /// Build an encrypter using the directional MAC key and encryption key.
+    /// `mac_key` has the length returned by [`Self::mac_key_len`]. Implementations must
+    /// erase any retained MAC key material when it is no longer needed.
+    ///
+    /// # Panics
+    /// The default implementation panics if the MAC key is not empty.
+    fn encrypter_with_mac(
+        &self, mac_key: &[u8], key: AeadKey, iv: &[u8], extra: &[u8],
+    ) -> Box<dyn RecordEncrypter> {
+        assert!(mac_key.is_empty(), "MAC-key suites must implement encrypter_with_mac");
+        self.encrypter(key, iv, extra)
+    }
+
+    /// Build a decrypter using the directional MAC key and encryption key.
+    /// `mac_key` has the length returned by [`Self::mac_key_len`]. Implementations must
+    /// erase any retained MAC key material when it is no longer needed.
+    ///
+    /// # Panics
+    /// The default implementation panics if the MAC key is not empty.
+    fn decrypter_with_mac(
+        &self, mac_key: &[u8], key: AeadKey, iv: &[u8],
+    ) -> Box<dyn RecordDecrypter> {
+        assert!(mac_key.is_empty(), "MAC-key suites must implement decrypter_with_mac");
+        self.decrypter(key, iv)
+    }
+
     /// Build a `RecordEncrypter` for the given key/iv and extra key block (which can be used for
     /// improving explicit nonce size security, if needed).
     ///
@@ -69,8 +103,8 @@ pub trait Tls12AeadAlgorithm: Send + Sync + 'static {
     /// The length of `iv` is set by [`KeyBlockShape::fixed_iv_len`].
     fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn RecordDecrypter>;
 
-    /// Return a `KeyBlockShape` that defines how large the `key_block` is and how it
-    /// is split up prior to calling `encrypter()`, `decrypter()` and/or `extract_keys()`.
+    /// Return the encryption key, IV, and extra lengths in the TLS 1.2 key block.
+    /// The directional MAC key length is returned separately by [`Self::mac_key_len`].
     fn key_block_shape(&self) -> KeyBlockShape;
 
     /// Convert the key material from `key`/`iv`, into a `ConnectionTrafficSecrets` item.
@@ -117,7 +151,6 @@ impl core::error::Error for UnsupportedOperationError {}
 
 /// How a TLS1.2 `key_block` is partitioned.
 ///
-/// Note: ciphersuites with non-zero `mac_key_length` are  not currently supported.
 #[expect(clippy::exhaustive_structs)]
 pub struct KeyBlockShape {
     /// How long keys are.

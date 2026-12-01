@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::common_state::{Protocol, Side};
 use crate::conn::{ConnectionRandoms, Exporter};
-use crate::crypto::cipher::{AeadKey, RecordDecrypter, RecordEncrypter, Tls12AeadAlgorithm};
+use crate::crypto::cipher::{AeadKey, RecordDecrypter, RecordEncrypter, Tls12AeadAlgorithm, UnsupportedOperationError};
 use crate::crypto::kx::{ActiveKeyExchange, KeyExchangeAlgorithm};
 use crate::crypto::tls12::PrfSecret;
 use crate::crypto::{self, CipherSuite, SignatureAlgorithm, SignatureScheme, hash};
@@ -279,26 +279,30 @@ impl ConnectionSecrets {
     /// Make a `RecordCipherPair` based on the given supported ciphersuite `self.suite`,
     /// and the session's `secrets`.
     pub(crate) fn make_cipher_pair(&self, side: Side) -> RecordCipherPair {
-        // Make a key block, and chop it up.
-        // Note: we don't implement any ciphersuites with nonzero mac_key_len.
         let key_block = self.make_key_block();
         let shape = self.suite.aead_alg.key_block_shape();
 
+        let (client_mac_key, key_block) = key_block.split_at(self.suite.aead_alg.mac_key_len());
+        let (server_mac_key, key_block) = key_block.split_at(self.suite.aead_alg.mac_key_len());
         let (client_write_key, key_block) = key_block.split_at(shape.enc_key_len);
         let (server_write_key, key_block) = key_block.split_at(shape.enc_key_len);
         let (client_write_iv, key_block) = key_block.split_at(shape.fixed_iv_len);
         let (server_write_iv, extra) = key_block.split_at(shape.fixed_iv_len);
 
-        let (write_key, write_iv, read_key, read_iv) = match side {
+        let (write_mac, write_key, write_iv, read_mac, read_key, read_iv) = match side {
             Side::Client => (
+                client_mac_key,
                 client_write_key,
                 client_write_iv,
+                server_mac_key,
                 server_write_key,
                 server_write_iv,
             ),
             Side::Server => (
+                server_mac_key,
                 server_write_key,
                 server_write_iv,
+                client_mac_key,
                 client_write_key,
                 client_write_iv,
             ),
@@ -307,19 +311,19 @@ impl ConnectionSecrets {
         (
             self.suite
                 .aead_alg
-                .decrypter(AeadKey::new(read_key), read_iv),
+                .decrypter_with_mac(read_mac, AeadKey::new(read_key), read_iv),
             self.suite
                 .aead_alg
-                .encrypter(AeadKey::new(write_key), write_iv, extra),
+                .encrypter_with_mac(write_mac, AeadKey::new(write_key), write_iv, extra),
         )
     }
 
     fn make_key_block(&self) -> Zeroizing<Vec<u8>> {
         let shape = self.suite.aead_alg.key_block_shape();
 
-        let len = (shape.enc_key_len + shape.fixed_iv_len) * 2 + shape.explicit_nonce_len;
+        let len = (self.suite.aead_alg.mac_key_len() + shape.enc_key_len + shape.fixed_iv_len) * 2 + shape.explicit_nonce_len;
 
-        let mut out = vec![0u8; len];
+        let mut out = Zeroizing::new(vec![0u8; len]);
 
         // NOTE: opposite order to above for no good reason.
         // Don't design security protocols on drugs, kids.
@@ -327,7 +331,7 @@ impl ConnectionSecrets {
         self.master_secret_prf
             .prf(&mut out, b"key expansion", &randoms);
 
-        Zeroizing::new(out)
+        out
     }
 
     pub(crate) fn suite(&self) -> &'static Tls12CipherSuite {
@@ -380,6 +384,9 @@ impl ConnectionSecrets {
     }
 
     pub(crate) fn extract_secrets(&self, side: Side) -> Result<PartiallyExtractedSecrets, Error> {
+        if self.suite.aead_alg.mac_key_len() != 0 {
+            return Err(UnsupportedOperationError.into());
+        }
         // Make a key block, and chop it up
         let key_block = self.make_key_block();
         let shape = self.suite.aead_alg.key_block_shape();
@@ -503,8 +510,77 @@ pub(crate) const DOWNGRADE_SENTINEL: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::cipher::{InboundOpaque, KeyBlockShape, OutboundPlain, Record};
     use crate::crypto::test_provider::KEY_EXCHANGE_GROUP;
     use crate::msgs::{ServerEcdhParams, ServerKeyExchangeParams};
+    use crate::suites::ConnectionTrafficSecrets;
+
+    struct MacAlgorithm;
+    struct TestCipher;
+
+    type CapturedKeys = (Vec<u8>, Vec<u8>, Vec<u8>);
+    static CAPTURE: std::sync::Mutex<Vec<CapturedKeys>> = std::sync::Mutex::new(Vec::new());
+
+    impl Tls12AeadAlgorithm for MacAlgorithm {
+        fn mac_key_len(&self) -> usize { 20 }
+        fn key_block_shape(&self) -> KeyBlockShape {
+            KeyBlockShape { enc_key_len: 16, fixed_iv_len: 16, explicit_nonce_len: 0 }
+        }
+        fn encrypter(&self, _: AeadKey, _: &[u8], _: &[u8]) -> Box<dyn RecordEncrypter> { unreachable!() }
+        fn decrypter(&self, _: AeadKey, _: &[u8]) -> Box<dyn RecordDecrypter> { unreachable!() }
+        fn encrypter_with_mac(&self, mac: &[u8], key: AeadKey, iv: &[u8], extra: &[u8]) -> Box<dyn RecordEncrypter> {
+            assert!(extra.is_empty());
+            CAPTURE.lock().unwrap().push((mac.to_vec(), key.as_ref().to_vec(), iv.to_vec()));
+            Box::new(TestCipher)
+        }
+        fn decrypter_with_mac(&self, mac: &[u8], key: AeadKey, iv: &[u8]) -> Box<dyn RecordDecrypter> {
+            CAPTURE.lock().unwrap().push((mac.to_vec(), key.as_ref().to_vec(), iv.to_vec()));
+            Box::new(TestCipher)
+        }
+        fn extract_keys(&self, _: AeadKey, _: &[u8], _: &[u8]) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> { unreachable!() }
+    }
+
+    impl RecordEncrypter for TestCipher {
+        fn encrypt(&mut self, _: Record<OutboundPlain<'_>>, _: u64, _: &mut Vec<u8>) -> Result<(), Error> { unreachable!() }
+        fn encrypted_payload_len(&self, _: usize) -> usize { unreachable!() }
+    }
+    impl RecordDecrypter for TestCipher {
+        fn decrypt<'a>(&mut self, _: Record<InboundOpaque<'a>>, _: u64) -> Result<Record<&'a [u8]>, Error> { unreachable!() }
+    }
+
+    #[test]
+    fn mac_key_block_direction_and_extraction() {
+        let suite = Box::leak(Box::new(Tls12CipherSuite {
+            common: CipherSuiteCommon {
+                suite: CipherSuite(0xff12),
+                hash_provider: crypto::test_provider::SHA256,
+                confidentiality_limit: u64::MAX,
+            },
+            protocol_version: crate::version::TLS12_VERSION,
+            prf_provider: &crypto::tls12::PrfUsingHmac(crypto::test_provider::HMAC_SHA256),
+            kx: KeyExchangeAlgorithm::ECDHE,
+            sign: &[],
+            aead_alg: &MacAlgorithm,
+        }));
+        let secrets = ConnectionSecrets::new_resume(ConnectionRandoms { client: [2; 32], server: [3; 32] }, suite, &[1; 48]);
+        let expected = [
+            0x3b,0x6f,0x0c,0x6b,0xe1,0x1a,0xac,0x59,0xfd,0xbc,0xad,0xee,0x4a,0xca,0x5f,0x48,0x7c,0x97,0xe6,0xb7,
+            0x8a,0xc3,0x8d,0x43,0x95,0x7f,0x6c,0x08,0x4b,0x2c,0x94,0x4f,0x4d,0x9f,0x14,0x3c,0xe2,0x6e,0xfe,0x79,
+            0xe6,0xef,0x7d,0x3a,0x5b,0x7c,0x4a,0x6e,0xd2,0xcf,0x0f,0x61,0x3b,0x16,0x1a,0xe5,
+            0xdb,0xde,0x90,0x18,0x60,0x0e,0xfe,0x98,0x08,0x45,0xa7,0xd4,0x11,0x9e,0x52,0x5b,
+            0x44,0x99,0x07,0xfb,0xca,0x72,0x74,0xa2,0x98,0x55,0x66,0xe5,0xaf,0xbc,0xa4,0x4b,
+            0x6c,0x23,0xd2,0x64,0xa7,0x21,0x8b,0xa1,0x30,0x2c,0x02,0x3d,0x88,0xe8,0x0c,0x1b,
+        ];
+        assert_eq!(secrets.make_key_block().as_slice(), expected);
+        let _ = secrets.make_cipher_pair(Side::Client);
+        let _ = secrets.make_cipher_pair(Side::Server);
+        let captured = CAPTURE.lock().unwrap();
+        let client = (expected[0..20].to_vec(), expected[40..56].to_vec(), expected[72..88].to_vec());
+        let server = (expected[20..40].to_vec(), expected[56..72].to_vec(), expected[88..104].to_vec());
+        assert_eq!(*captured, [server.clone(), client.clone(), client, server]);
+        assert!(secrets.extract_secrets(Side::Client).is_err());
+        assert!(secrets.extract_secrets(Side::Server).is_err());
+    }
 
     #[test]
     fn server_ecdhe_remaining_bytes() {
