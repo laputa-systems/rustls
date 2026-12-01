@@ -814,8 +814,11 @@ impl<'a> Codec<'a> for CertificatePayloadTls13<'a> {
     }
 }
 
-pub(crate) static ALL_KEY_EXCHANGE_ALGORITHMS: &[KeyExchangeAlgorithm] =
-    &[KeyExchangeAlgorithm::ECDHE, KeyExchangeAlgorithm::DHE];
+pub(crate) static ALL_KEY_EXCHANGE_ALGORITHMS: &[KeyExchangeAlgorithm] = &[
+    KeyExchangeAlgorithm::ECDHE,
+    KeyExchangeAlgorithm::DHE,
+    KeyExchangeAlgorithm::RSA,
+];
 
 // We don't support arbitrary curves.  It's a terrible
 // idea and unnecessary attack surface.  Please,
@@ -855,13 +858,15 @@ pub(crate) trait KxDecode<'a>: Sized {
 pub(crate) enum ClientKeyExchangeParams {
     Ecdh(ClientEcdhParams),
     Dh(ClientDhParams),
+    Rsa(ClientRsaParams),
 }
 
 impl ClientKeyExchangeParams {
-    pub(crate) fn pub_key(&self) -> &[u8] {
+    pub(crate) fn pub_key(&self) -> Option<&[u8]> {
         match self {
-            Self::Ecdh(ecdh) => ecdh.public.bytes(),
-            Self::Dh(dh) => dh.public.bytes(),
+            Self::Ecdh(ecdh) => Some(ecdh.public.bytes()),
+            Self::Dh(dh) => Some(dh.public.bytes()),
+            Self::Rsa(_) => None,
         }
     }
 
@@ -869,6 +874,7 @@ impl ClientKeyExchangeParams {
         match self {
             Self::Ecdh(ecdh) => ecdh.encode(buf),
             Self::Dh(dh) => dh.encode(buf),
+            Self::Rsa(rsa) => rsa.encode(buf),
         }
     }
 }
@@ -879,6 +885,25 @@ impl KxDecode<'_> for ClientKeyExchangeParams {
         Ok(match algo {
             ECDHE => Self::Ecdh(ClientEcdhParams::read(r)?),
             DHE => Self::Dh(ClientDhParams::read(r)?),
+            RSA => Self::Rsa(ClientRsaParams::read(r)?),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ClientRsaParams {
+    /// RFC 5246: `public-key-encrypted PreMasterSecret` (a `opaque <1..2^16-1>`).
+    pub(crate) encrypted: SizedPayload<'static, u16, NonEmpty>,
+}
+
+impl Codec<'_> for ClientRsaParams {
+    fn encode(&self, bytes: &mut Vec<u8>) {
+        self.encrypted.encode(bytes);
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, InvalidMessage> {
+        Ok(Self {
+            encrypted: SizedPayload::read(r)?.into_owned(),
         })
     }
 }
@@ -1004,11 +1029,13 @@ pub(crate) enum ServerKeyExchangeParams {
 }
 
 impl ServerKeyExchangeParams {
-    pub(crate) fn new(kx: &dyn ActiveKeyExchange) -> Self {
-        match kx.group().key_exchange_algorithm() {
+    pub(crate) fn new(kx: &dyn ActiveKeyExchange) -> Option<Self> {
+        Some(match kx.group().key_exchange_algorithm() {
             KeyExchangeAlgorithm::DHE => Self::Dh(ServerDhParams::new(kx)),
             KeyExchangeAlgorithm::ECDHE => Self::Ecdh(ServerEcdhParams::new(kx)),
-        }
+            // A named group never uses RSA key transport.
+            KeyExchangeAlgorithm::RSA => return None,
+        })
     }
 
     pub(crate) fn pub_key(&self) -> &[u8] {
@@ -1032,6 +1059,9 @@ impl KxDecode<'_> for ServerKeyExchangeParams {
         Ok(match algo {
             ECDHE => Self::Ecdh(ServerEcdhParams::read(r)?),
             DHE => Self::Dh(ServerDhParams::read(r)?),
+            RSA => return Err(InvalidMessage::UnexpectedMessage(
+                "ServerKeyExchange for RSA key exchange",
+            )),
         })
     }
 }

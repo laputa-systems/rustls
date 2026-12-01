@@ -76,6 +76,7 @@ pub const DEFAULT_PROVIDER: CryptoProvider = CryptoProvider {
     secure_random: &Ring,
     key_provider: &Ring,
     ticketer_factory: &Ring,
+    rsa_key_transport: None,
 };
 
 /// The default `CryptoProvider` backed by *ring* that only supports TLS1.3.

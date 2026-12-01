@@ -35,6 +35,7 @@ pub const PROVIDER: crypto::CryptoProvider = crypto::CryptoProvider {
     secure_random: &Provider,
     key_provider: &Provider,
     ticketer_factory: &Provider,
+    rsa_key_transport: None,
 };
 
 pub const PROVIDER_TLS12: crypto::CryptoProvider = crypto::CryptoProvider {

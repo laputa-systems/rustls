@@ -109,6 +109,7 @@ pub const DEFAULT_PROVIDER: CryptoProvider = CryptoProvider {
     secure_random: &AwsLcRs,
     key_provider: &AwsLcRs,
     ticketer_factory: &AwsLcRs,
+    rsa_key_transport: None,
 };
 
 /// The default `CryptoProvider` backed by aws-lc-rs that only supports TLS1.3.

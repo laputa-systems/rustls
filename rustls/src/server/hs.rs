@@ -717,6 +717,8 @@ impl ExpectClientHello {
                 KeyExchangeAlgorithm::ECDHE => {
                     ecdhe_possible |= supported;
                 }
+                // Named groups never select RSA key transport.
+                KeyExchangeAlgorithm::RSA => {}
             }
         }
 

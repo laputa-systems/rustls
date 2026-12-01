@@ -662,6 +662,9 @@ pub enum KeyExchangeAlgorithm {
     DHE,
     /// Key exchange performed via elliptic curve Diffie-Hellman.
     ECDHE,
+    /// RSA key transport, where the client encrypts the premaster secret to the
+    /// server's certificate key (RFC 5246 section 7.4.7.1).
+    RSA,
 }
 
 #[cfg(test)]

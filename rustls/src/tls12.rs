@@ -226,6 +226,41 @@ impl ConnectionSecrets {
         })
     }
 
+    /// Derive the master secret from an already-agreed premaster secret,
+    /// as TLS1.2 RSA key transport provides.
+    pub(crate) fn from_premaster_secret(
+        premaster: &[u8; 48],
+        ems_seed: Option<hash::Output>,
+        randoms: ConnectionRandoms,
+        suite: &'static Tls12CipherSuite,
+    ) -> Self {
+        let (label, seed) = match ems_seed {
+            Some(seed) => ("extended master secret", Seed::Ems(seed)),
+            None => (
+                "master secret",
+                Seed::Randoms(join_randoms(&randoms.client, &randoms.server)),
+            ),
+        };
+
+        let mut master_secret = [0u8; 48];
+        suite
+            .prf_provider
+            .new_secret(premaster)
+            .prf(&mut master_secret, label.as_bytes(), seed.as_ref());
+        let master_secret = Zeroizing::new(master_secret);
+
+        let master_secret_prf = suite
+            .prf_provider
+            .new_secret(&master_secret);
+
+        Self {
+            randoms,
+            suite,
+            master_secret,
+            master_secret_prf,
+        }
+    }
+
     pub(crate) fn new_resume(
         randoms: ConnectionRandoms,
         suite: &'static Tls12CipherSuite,

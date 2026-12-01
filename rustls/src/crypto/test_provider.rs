@@ -38,6 +38,7 @@ pub const TEST_PROVIDER: crypto::CryptoProvider = crypto::CryptoProvider {
     secure_random: &Provider,
     key_provider: &Provider,
     ticketer_factory: &Provider,
+    rsa_key_transport: None,
 };
 
 #[derive(Debug)]

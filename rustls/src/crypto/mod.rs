@@ -6,7 +6,9 @@ use core::fmt::{self, Debug};
 use core::hash::{Hash, Hasher};
 use core::time::Duration;
 
-use pki_types::{FipsStatus, PrivateKeyDer, SignatureVerificationAlgorithm};
+use pki_types::{
+    FipsStatus, PrivateKeyDer, SignatureVerificationAlgorithm, SubjectPublicKeyInfoDer,
+};
 
 use crate::crypto::kx::KeyExchangeAlgorithm;
 use crate::enums::ProtocolVersion;
@@ -179,6 +181,12 @@ pub struct CryptoProvider {
 
     /// Provider for creating [`TicketProducer`]s for stateless session resumption.
     pub ticketer_factory: &'static dyn TicketerFactory,
+
+    /// Provider for RSA key transport, as used by TLS1.2 RSA key exchange suites.
+    ///
+    /// A `CryptoProvider` with a [`Tls12CipherSuite`] whose key exchange is
+    /// [`KeyExchangeAlgorithm::RSA`] must set this.
+    pub rsa_key_transport: Option<&'static dyn RsaKeyTransport>,
 }
 
 impl CryptoProvider {
@@ -197,6 +205,7 @@ impl CryptoProvider {
             secure_random,
             key_provider,
             ticketer_factory,
+            rsa_key_transport,
         } = self;
 
         let mut status = Ord::min(
@@ -205,6 +214,9 @@ impl CryptoProvider {
         );
         status = Ord::min(status, key_provider.fips());
         status = Ord::min(status, ticketer_factory.fips());
+        if let Some(transport) = rsa_key_transport {
+            status = Ord::min(status, transport.fips());
+        }
         for cs in tls12_cipher_suites.iter() {
             status = Ord::min(status, cs.fips());
         }
@@ -253,6 +265,9 @@ impl CryptoProvider {
         }
 
         for cs in self.tls12_cipher_suites.iter() {
+            if cs.kx == KeyExchangeAlgorithm::RSA {
+                continue;
+            }
             if supported_kx_algos.contains(&cs.kx) {
                 continue;
             }
@@ -262,6 +277,20 @@ impl CryptoProvider {
                 key exchange groups were present in `CryptoProvider`'s `kx_groups` field",
                 cs.kx,
             )));
+        }
+
+        if self.rsa_key_transport.is_none() {
+            if let Some(cs) = self
+                .tls12_cipher_suites
+                .iter()
+                .find(|cs| cs.kx == KeyExchangeAlgorithm::RSA)
+            {
+                return Err(Error::General(alloc::format!(
+                    "TLS1.2 cipher suite {:?} requires RSA key transport, but `CryptoProvider`'s \
+                    `rsa_key_transport` field is None",
+                    cs.common.suite,
+                )));
+            }
         }
 
         Ok(())
@@ -540,6 +569,28 @@ pub trait KeyProvider: Send + Sync + Debug {
     ///
     /// The returned status must cover all possible key types supported by
     /// [`KeyProvider::load_private_key()`].
+    fn fips(&self) -> FipsStatus {
+        FipsStatus::Unvalidated
+    }
+}
+
+/// RSAES-PKCS1-v1_5 encryption of a TLS premaster secret to a server's RSA key.
+///
+/// This is the key transport step of TLS1.2 RSA key exchange
+/// (RFC 5246 section 7.4.7.1).
+pub trait RsaKeyTransport: Debug + Send + Sync {
+    /// Encrypt `premaster` to the RSA public key in `spki` using
+    /// RSAES-PKCS1-v1_5.
+    ///
+    /// `spki` is the server certificate's SubjectPublicKeyInfo. The returned
+    /// ciphertext is the modulus length in bytes.
+    fn encrypt_premaster(
+        &self,
+        spki: SubjectPublicKeyInfoDer<'_>,
+        premaster: &[u8; 48],
+    ) -> Result<Vec<u8>, Error>;
+
+    /// Return the FIPS validation status of this implementation.
     fn fips(&self) -> FipsStatus {
         FipsStatus::Unvalidated
     }

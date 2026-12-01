@@ -448,7 +448,8 @@ mod client_hello {
         randoms: &ConnectionRandoms,
     ) -> Result<GroupAndKeyExchange, Error> {
         let kx = selected_group.start()?.into_single();
-        let kx_params = ServerKeyExchangeParams::new(&*kx);
+        let kx_params = ServerKeyExchangeParams::new(&*kx)
+            .ok_or_else(|| Error::General("RSA key transport has no ServerKeyExchange".into()))?;
 
         let mut msg = Vec::new();
         msg.extend(randoms.client);
@@ -650,10 +651,13 @@ impl State<ServerSide> for ExpectClientKx {
         // resulting premaster secret.
         let peer_kx_params =
             tls12::decode_kx_params::<ClientKeyExchangeParams>(self.suite.kx, client_kx.bytes())?;
+        let peer_pub_key = peer_kx_params
+            .pub_key()
+            .ok_or(InvalidMessage::MissingKeyExchange)?;
 
         let secrets = ConnectionSecrets::from_key_exchange(
             self.server_kx.kx,
-            peer_kx_params.pub_key(),
+            peer_pub_key,
             ems_seed,
             self.randoms,
             self.suite,
