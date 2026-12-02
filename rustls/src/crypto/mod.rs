@@ -60,6 +60,8 @@ pub use signer::{
     SigningKey, SingleCredential, VerifiedIdentity, public_key_to_spki,
 };
 
+pub use crate::verify::CertificateEvidence;
+
 pub use crate::suites::CipherSuiteCommon;
 
 /// Controls core cryptography used by rustls.

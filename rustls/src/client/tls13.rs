@@ -691,7 +691,7 @@ impl State<ClientSide> for ExpectEncryptedExtensions {
                 // We *don't* reverify the certificate chain here: resumption is a
                 // continuation of the previous session in terms of security policy.
                 let peer_identity =
-                    VerifiedIdentity::assertion(resuming_session.peer_identity().clone());
+                    resuming_session.verified_peer_identity().clone();
                 let sig_verified = HandshakeSignatureValid::assertion();
                 Ok(Box::new(ExpectFinished {
                     hs: self.hs,
@@ -1311,6 +1311,9 @@ impl VerifySidePeerIdentity<ClientSide> for AwaitServerIdentityVerification {
             })?;
 
         let alpn = self.hs.alpn_protocol.clone();
+        let peer_identity = peer_identity.bind_certificate_evidence(
+            &self.peer_identity, self.ocsp_response, self.signed_certificate_timestamps,
+        );
         Ok(Box::new(ExpectFinished {
             hs: self.hs,
             session_input: Tls13ClientSessionInput {

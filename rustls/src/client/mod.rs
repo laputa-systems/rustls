@@ -144,7 +144,7 @@ impl Tls13Session {
                 .find(|s| s.common.suite == suite)
                 .ok_or(ApiMisuse::ResumingFromUnknownCipherSuite(suite))?;
 
-            Ok(Self {
+            let mut value = Self {
                 suite: Tls13ProtocolSuite::Tcp(suite),
                 secret: Zeroizing::new(SizedPayload::<u8>::read(reader)?.into_owned()),
                 age_add: u32::read(reader)?,
@@ -155,7 +155,9 @@ impl Tls13Session {
                     1 => Some(ApplicationProtocol::read(reader)?.to_owned()),
                     _ => None,
                 },
-            })
+            };
+            value.common.read_evidence(reader)?;
+            Ok(value)
         })
     }
 
@@ -204,6 +206,7 @@ impl Tls13Session {
         } else {
             0u8.encode(buf);
         }
+        self.common.encode_evidence(buf);
     }
 
     /// Test only: CAS `max_early_data_size` from `expected` to `desired`
@@ -284,7 +287,7 @@ impl Tls12Session {
                 .find(|s| s.common.suite == suite)
                 .ok_or(ApiMisuse::ResumingFromUnknownCipherSuite(suite))?;
 
-            Ok(Self {
+            let mut value = Self {
                 suite: *suite,
                 session_id: SessionId::read(reader)?,
                 master_secret: Zeroizing::new(
@@ -294,7 +297,9 @@ impl Tls12Session {
                 ),
                 extended_ms: matches!(u8::read(reader)?, 1),
                 common: ClientSessionCommon::read(reader)?,
-            })
+            };
+            value.common.read_evidence(reader)?;
+            Ok(value)
         })
     }
 
@@ -324,6 +329,7 @@ impl Tls12Session {
         buf.extend_from_slice(&*self.master_secret);
         buf.push(self.extended_ms as u8);
         self.common.encode(buf);
+        self.common.encode_evidence(buf);
     }
 
     /// Test only: rewind epoch by `delta` seconds.
@@ -383,8 +389,40 @@ impl ClientSessionCommon {
         }
     }
 
-    pub(crate) fn peer_identity(&self) -> &Identity<'static> {
+    pub(crate) fn verified_peer_identity(&self) -> &VerifiedIdentity<'static> {
         &self.peer_identity
+    }
+
+    fn encode_evidence(&self, buf: &mut Vec<u8>) {
+        if let Some(evidence) = self.peer_identity.certificate_evidence() {
+            buf.push(1);
+            for bytes in [evidence.ocsp_response(), evidence.signed_certificate_timestamps()] {
+                buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                buf.extend_from_slice(bytes);
+            }
+        }
+    }
+
+    fn read_evidence(&mut self, reader: &mut Reader<'_>) -> Result<(), InvalidMessage> {
+        if !reader.any_left() {
+            return Ok(());
+        }
+        if u8::read(reader)? != 1 || !matches!(self.peer_identity.identity(), Identity::X509(_)) {
+            return Err(InvalidMessage::UnexpectedMessage("session certificate evidence"));
+        }
+        let mut read = || -> Result<Vec<u8>, InvalidMessage> {
+            let len = u32::read(reader)? as usize;
+            if len > 0xffff {
+                return Err(InvalidMessage::MessageTooLarge);
+            }
+            Ok(reader.take(len).ok_or(InvalidMessage::MessageTooShort)?.to_vec())
+        };
+        let ocsp = read()?;
+        let scts = read()?;
+        self.peer_identity = Arc::new(
+            self.peer_identity.as_ref().clone().with_certificate_evidence(ocsp, scts),
+        );
+        Ok(())
     }
 
     pub(crate) fn ticket(&self) -> &[u8] {

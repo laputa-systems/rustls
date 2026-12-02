@@ -1466,3 +1466,61 @@ impl TicketProducer for ZeroLifetimeTicketer {
         Duration::ZERO
     }
 }
+
+#[test]
+fn resumed_session_preserves_its_own_certificate_evidence() {
+    for (client_config, _, expect) in MultiTest::new(provider::DEFAULT_PROVIDER)
+        .with_server_verifier(Box::new(|_, _| Arc::new(rustls_test::MockServerVerifier::accepts_anything().requesting_ocsp_response())))
+    {
+        let make_server = |ocsp: &'static [u8]| {
+            ServerConfig::builder(client_config.provider().clone())
+                .with_no_client_auth()
+                .with_single_cert_with_ocsp(expect.key_type.identity(), expect.key_type.key(), Arc::from(ocsp))
+                .unwrap()
+        };
+        let first_server = Arc::new(make_server(b"first ocsp"));
+        let mut second_server = make_server(b"second ocsp");
+        second_server.session_storage = first_server.session_storage.clone();
+        second_server.ticketer = first_server.ticketer.clone();
+        let second_server = Arc::new(second_server);
+        for (server_config, expected_handshake, expected_ocsp) in [
+            (&first_server, HandshakeKind::Full, &b"first ocsp"[..]),
+            (&second_server, HandshakeKind::Resumed, &b"first ocsp"[..]),
+            (&second_server, HandshakeKind::Resumed, &b"first ocsp"[..]),
+        ] {
+            let (mut client, mut server, mut buf) = make_pair_for_arc_configs(&client_config, server_config);
+            buf.handshake(&mut client, &mut server);
+            assert_eq!(client.handshake_kind(), Some(expected_handshake));
+            let identity = client.peer_identity().unwrap();
+            let evidence = identity.certificate_evidence().unwrap();
+            assert_eq!(evidence.ocsp_response(), expected_ocsp);
+            assert!(evidence.signed_certificate_timestamps().is_empty());
+        }
+        let mut simultaneous_config = ClientConfig::clone(&client_config);
+        simultaneous_config.resumption = Resumption::default();
+        let simultaneous_config = Arc::new(simultaneous_config);
+        let (mut client_a, mut server_a, mut buf_a) = make_pair_for_arc_configs(&simultaneous_config, &first_server);
+        let (mut client_b, mut server_b, mut buf_b) = make_pair_for_arc_configs(&simultaneous_config, &second_server);
+        buf_a.handshake(&mut client_a, &mut server_a);
+        buf_b.handshake(&mut client_b, &mut server_b);
+        assert_eq!(client_a.handshake_kind(), Some(HandshakeKind::Full));
+        assert_eq!(client_b.handshake_kind(), Some(HandshakeKind::Full));
+        assert_eq!(client_a.peer_identity().unwrap().certificate_evidence().unwrap().ocsp_response(), b"first ocsp");
+        assert_eq!(client_b.peer_identity().unwrap().certificate_evidence().unwrap().ocsp_response(), b"second ocsp");
+        let (mut client, mut server, mut buf) = make_pair_for_arc_configs(&simultaneous_config, &second_server);
+        buf.handshake(&mut client, &mut server);
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
+        assert_eq!(client.peer_identity().unwrap().certificate_evidence().unwrap().ocsp_response(), b"second ocsp");
+        let mut isolated_config = ClientConfig::clone(&client_config);
+        isolated_config.resumption = Resumption::default();
+        let (mut isolated, mut server, mut buf) = make_pair_for_arc_configs(&Arc::new(isolated_config), &second_server);
+        buf.handshake(&mut isolated, &mut server);
+        assert_eq!(isolated.handshake_kind(), Some(HandshakeKind::Full));
+        assert_eq!(isolated.peer_identity().unwrap().certificate_evidence().unwrap().ocsp_response(), b"second ocsp");
+        let fresh_server = Arc::new(make_server(b"fresh ocsp"));
+        let (mut client, mut server, mut buf) = make_pair_for_arc_configs(&client_config, &fresh_server);
+        buf.handshake(&mut client, &mut server);
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+        assert_eq!(client.peer_identity().unwrap().certificate_evidence().unwrap().ocsp_response(), b"fresh ocsp");
+    }
+}

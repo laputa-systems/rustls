@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt::Debug;
-use core::hash::Hasher;
+use core::hash::{Hash, Hasher};
 use core::ops::Deref;
 
 use pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
@@ -442,26 +442,92 @@ impl FinishedMessageVerified {
 #[derive(Debug)]
 pub(crate) struct PeerVerified(());
 
-/// A peer's identity, which has been verified.
+/// Stapled certificate evidence associated with an authenticated server session.
+///
+/// The byte strings are the original TLS evidence, not an independent verification result.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct VerifiedIdentity<'a>(Identity<'a>);
+pub struct CertificateEvidence {
+    ocsp_response: Vec<u8>,
+    signed_certificate_timestamps: Vec<u8>,
+}
+
+impl CertificateEvidence {
+    /// The stapled OCSP response, or an empty slice if the server supplied none.
+    pub fn ocsp_response(&self) -> &[u8] {
+        &self.ocsp_response
+    }
+
+    /// The TLS signed certificate timestamp list, or an empty slice if none was supplied.
+    pub fn signed_certificate_timestamps(&self) -> &[u8] {
+        &self.signed_certificate_timestamps
+    }
+}
+
+/// A peer's identity, which has been verified.
+/// Equality and hashing compare the identity, not its certificate evidence.
+#[derive(Clone)]
+pub struct VerifiedIdentity<'a> {
+    identity: Identity<'a>,
+    evidence: Option<Arc<CertificateEvidence>>,
+}
 
 impl<'a> VerifiedIdentity<'a> {
     /// Make a `VerifiedIdentity`, noting that `identity` has been verified somehow.
     pub fn assertion(identity: Identity<'a>) -> Self {
-        VerifiedIdentity(identity)
+        Self {
+            identity,
+            evidence: None,
+        }
     }
 
     /// Borrow the verified [`Identity`].
     pub fn identity(&self) -> &Identity<'a> {
-        &self.0
+        &self.identity
+    }
+
+    /// The original stapled evidence from the authenticated server handshake.
+    ///
+    /// `None` means the evidence was unavailable, including for non-X.509 identities,
+    /// a verifier-selected identity different from the presented identity, or a legacy session.
+    /// Evidence is returned only after a handshake has authenticated the selected session.
+    /// A persistent session store must protect its stored data from tampering.
+    pub fn certificate_evidence(&self) -> Option<&CertificateEvidence> {
+        self.evidence.as_deref()
+    }
+
+    pub(crate) fn with_certificate_evidence(
+        mut self,
+        ocsp_response: Vec<u8>,
+        signed_certificate_timestamps: Vec<u8>,
+    ) -> Self {
+        self.evidence = Some(Arc::new(CertificateEvidence {
+            ocsp_response,
+            signed_certificate_timestamps,
+        }));
+        self
+    }
+
+    pub(crate) fn bind_certificate_evidence(
+        self,
+        presented: &Identity<'_>,
+        ocsp: Vec<u8>,
+        scts: Vec<u8>,
+    ) -> Self {
+        if matches!(self.identity(), Identity::X509(_)) && self.identity() == presented {
+            self.with_certificate_evidence(ocsp, scts)
+        } else {
+            Self { evidence: None, ..self }
+        }
     }
 
     /// Convert the value into an owned one.
     ///
     /// This is a straight move if the value is already owned.
     pub fn into_owned(self) -> VerifiedIdentity<'static> {
-        VerifiedIdentity(self.0.into_owned())
+        VerifiedIdentity {
+            identity: self.identity.into_owned(),
+            evidence: self.evidence,
+        }
     }
 
     pub(crate) fn as_marker(&self) -> PeerVerified {
@@ -469,21 +535,42 @@ impl<'a> VerifiedIdentity<'a> {
     }
 
     pub(crate) fn into_inner(self) -> Identity<'a> {
-        self.0
+        self.identity
+    }
+}
+
+impl Debug for VerifiedIdentity<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("VerifiedIdentity")
+            .field(&self.identity)
+            .finish()
+    }
+}
+
+impl PartialEq for VerifiedIdentity<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
+impl Eq for VerifiedIdentity<'_> {}
+
+impl Hash for VerifiedIdentity<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.identity.hash(state);
     }
 }
 
 impl PartialEq<Identity<'_>> for VerifiedIdentity<'_> {
     fn eq(&self, other: &Identity<'_>) -> bool {
-        self.0 == *other
+        self.identity == *other
     }
 }
 
 impl<'a> Deref for VerifiedIdentity<'a> {
     type Target = Identity<'a>;
-
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.identity
     }
 }
 
@@ -500,4 +587,20 @@ fn assertions_are_debug() {
         format!("{:?}", FinishedMessageVerified::assertion()),
         "FinishedMessageVerified(())"
     );
+}
+
+#[test]
+fn certificate_evidence_is_bound_only_to_the_presented_identity() {
+    use alloc::vec;
+    use crate::crypto::CertificateIdentity;
+    let certificate = |bytes: &'static [u8]| Identity::X509(CertificateIdentity {
+        end_entity: CertificateDer::from(bytes),
+        intermediates: vec![],
+    });
+    let first = certificate(b"first");
+    let other = certificate(b"other");
+    let verified = VerifiedIdentity::assertion(first.clone()).bind_certificate_evidence(&first, vec![1], vec![2]);
+    assert_eq!(verified.certificate_evidence().unwrap().ocsp_response(), &[1]);
+    let mismatched = verified.bind_certificate_evidence(&other, vec![3], vec![4]);
+    assert!(mismatched.certificate_evidence().is_none());
 }

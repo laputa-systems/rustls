@@ -191,7 +191,7 @@ mod server_hello {
                     // Since we're resuming, we verified the certificate and
                     // proof of possession in the prior session.
                     let peer_identity =
-                        VerifiedIdentity::assertion(resuming.peer_identity().clone());
+                        resuming.verified_peer_identity().clone();
                     let sig_verified = HandshakeSignatureValid::assertion();
 
                     let hs = HandshakeState {
@@ -872,6 +872,9 @@ impl VerifySidePeerIdentity<ClientSide> for AwaitServerIdentityVerification {
         output: &mut dyn Output<'_>,
     ) -> Result<ClientState, Error> {
         let suite = self.suite;
+        let peer_identity = peer_identity.bind_certificate_evidence(
+            &self.peer_identity, self.ocsp_response.clone(), self.hs.signed_certificate_timestamps.clone(),
+        );
 
         // 1. Verify the cert chain.
         // 2. Verify that the top certificate signed their kx.

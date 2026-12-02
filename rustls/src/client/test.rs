@@ -64,7 +64,7 @@ fn tls12_client_session_value_roundtrip() {
         VerifiedIdentity::assertion(Identity::X509(crate::crypto::CertificateIdentity {
             end_entity: CertificateDer::from(&b"test cert"[..]),
             intermediates: vec![],
-        }));
+        })).with_certificate_evidence(vec![1, 2], vec![3, 4, 5]);
 
     let session = Tls12Session::new(
         TEST_PROVIDER.tls12_cipher_suites[0],
@@ -87,15 +87,30 @@ fn tls12_client_session_value_roundtrip() {
     assert_eq!(decoded.extended_ms, session.extended_ms);
     assert_eq!(decoded.common.ticket(), session.common.ticket());
     assert_eq!(decoded.common.epoch, session.common.epoch);
-    assert_eq!(*decoded.common.peer_identity(), peer_identity.into());
+    assert_eq!(*decoded.common.verified_peer_identity().identity(), peer_identity.clone().into());
+    let evidence = decoded.common.verified_peer_identity().certificate_evidence().unwrap();
+    assert_eq!(evidence.ocsp_response(), &[1, 2]);
+    assert_eq!(evidence.signed_certificate_timestamps(), &[3, 4, 5]);
+    let legacy = &encoded[..encoded.len() - 14];
+    let decoded_legacy = Tls12Session::from_slice(legacy, &TEST_PROVIDER).unwrap();
+    assert!(decoded_legacy.common.verified_peer_identity().certificate_evidence().is_none());
+    assert!(Tls12Session::from_slice(&encoded[..encoded.len() - 1], &TEST_PROVIDER).is_err());
+    let mut invalid = encoded.clone();
+    let marker = invalid.len() - 14;
+    invalid[marker] = 2;
+    assert!(Tls12Session::from_slice(&invalid, &TEST_PROVIDER).is_err());
+    invalid[marker] = 1;
+    invalid[marker + 1..marker + 5].copy_from_slice(&65536u32.to_be_bytes());
+    assert!(Tls12Session::from_slice(&invalid, &TEST_PROVIDER).is_err());
 }
 
 #[test]
 fn tls13_client_session_value_roundtrip() {
     let age_add = 0x12345678_u32;
-    let peer_identity = VerifiedIdentity::assertion(Identity::RawPublicKey(
-        pki_types::SubjectPublicKeyInfoDer::from(&b"raw public key"[..]),
-    ));
+    let peer_identity = VerifiedIdentity::assertion(Identity::X509(crate::crypto::CertificateIdentity {
+        end_entity: CertificateDer::from(&b"test cert"[..]),
+        intermediates: vec![],
+    })).with_certificate_evidence(vec![], vec![9]);
 
     let session = Tls13Session::new(
         &NewSessionTicketPayloadTls13 {
@@ -134,7 +149,14 @@ fn tls13_client_session_value_roundtrip() {
     assert_eq!(decoded.alpn, session.alpn);
     assert_eq!(decoded.common.ticket(), session.common.ticket());
     assert_eq!(decoded.common.epoch, session.common.epoch);
-    assert_eq!(*decoded.common.peer_identity(), peer_identity.into());
+    assert_eq!(*decoded.common.verified_peer_identity().identity(), peer_identity.into());
+    let evidence = decoded.common.verified_peer_identity().certificate_evidence().unwrap();
+    assert_eq!(evidence.ocsp_response(), &[]);
+    assert_eq!(evidence.signed_certificate_timestamps(), &[9]);
+    let legacy = &encoded[..encoded.len() - 10];
+    let decoded_legacy = Tls13Session::from_slice(legacy, &TEST_PROVIDER).unwrap();
+    assert!(decoded_legacy.common.verified_peer_identity().certificate_evidence().is_none());
+    assert!(Tls13Session::from_slice(&encoded[..encoded.len() - 1], &TEST_PROVIDER).is_err());
 }
 
 /// Tests that session_ticket(35) extension
