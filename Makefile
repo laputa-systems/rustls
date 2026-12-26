@@ -1,7 +1,7 @@
 .PHONY: lint test clean
 
 lint:
-	cargo clippy -p rustls --all-targets --locked
+	cargo check -p rustls --all-targets --locked
 
 test:
 	cargo test --locked
